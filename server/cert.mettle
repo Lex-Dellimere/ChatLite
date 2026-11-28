@@ -7,9 +7,9 @@ import "std/mem";
 import "std/time";
 import "cryptex/core/types";
 import "cryptex/ecc/sign";
-import "chat/proto/noise";
-import "chat/proto/wire";
-import "chat/proto/ws";
+import "chatlite/shared/noise";
+import "chatlite/shared/wire";
+import "chatlite/shared/ws";
 
 fn tlv(out: ChatBuf*, tag: int64, body: ChatBuf*) {
   chat_put_u8(out, tag);
@@ -60,7 +60,8 @@ fn name(out: ChatBuf*) {
 fn utc(out: ChatBuf*, unix_s: int64) {
   var d: DateTime = time_utc(unix_s * 1000000000);
   var t: ChatBuf;
-  var v: int64[6] = [(int64)(d.year % 100), (int64)d.month, (int64)d.day, (int64)d.hour, (int64)d.minute, (int64)d.second];
+  var v: int64[6] = [(int64)(d.year % 100), (int64)d.month, (int64)d.day, (int64)d.hour,
+      (int64)d.minute, (int64)d.second];
   for i: int64 in 0..6 {
     chat_put_u8(&t, 48 + v[i] / 10);
     chat_put_u8(&t, 48 + v[i] % 10);
@@ -77,7 +78,9 @@ fn pem(out: ChatBuf*, label: string, der: ChatBuf*) {
   var at: int64 = 0;
   while (at < n) {
     var k: int64 = n - at;
-    if (k > 64) { k = 64; }
+    if (k > 64) {
+      k = 64;
+    }
     chat_put_bytes(out, &b64[at], k);
     chat_put_u8(out, 10);
     at = at + k;
@@ -108,7 +111,10 @@ export fn chat_make_cert(cert: ChatBuf*, key: ChatBuf*) {
   name(&tbs);
   var now: int64 = time_unix();
   var until: int64 = now + 20 * 365 * 86400;
-  if (until > 2524607999) { until = 2524607999; }  // utctime ends with 2049
+  // utctime ends with 2049
+  if (until > 2524607999) {
+    until = 2524607999;
+  }
   utc(&x, now - 86400);
   utc(&x, until);
   tlv(&tbs, 0x30, &x);

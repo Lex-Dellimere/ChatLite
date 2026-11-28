@@ -7,7 +7,8 @@ export fn mettle_safety_region_begin(p: rawptr, n: int64) { }
 export fn mettle_safety_region_end(p: rawptr) { }
 
 // returns what was there
-@naked export fn mettle_atomic_compare_exchange_i32(target: int32*, exchange: int32, comparand: int32) -> int32 {
+@naked export fn mettle_atomic_compare_exchange_i32(target: int32*, exchange: int32,
+    comparand: int32) -> int32 {
   asm {
     mov eax, r8d
     lock cmpxchg [rcx], edx

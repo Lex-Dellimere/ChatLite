@@ -10,8 +10,14 @@ export fn chat_tz_offset_min(unix_s: int64) -> int32 {
   // TIME_ZONE_INFORMATION: Bias at 0, StandardBias at 84, DaylightBias at 168
   var tzi: uint8[176];
   var r: uint32 = chat_w_tzinfo(&tzi[0]);
-  if (r == (uint32)0xFFFFFFFF) { return 0; }
+  if (r == (uint32)0xFFFFFFFF) {
+    return 0;
+  }
   var bias: int32 = i32_at(&tzi[0]);
-  if (r == (uint32)2) { bias = bias + i32_at(&tzi[168]); } else if (r == (uint32)1) { bias = bias + i32_at(&tzi[84]); }
+  if (r == (uint32)2) {
+    bias = bias + i32_at(&tzi[168]);
+  } else if (r == (uint32)1) {
+    bias = bias + i32_at(&tzi[84]);
+  }
   return -bias;
 }

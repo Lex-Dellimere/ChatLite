@@ -1,19 +1,17 @@
-// a tls 1.3 client (rfc 8446) that never touches a socket: bytes from the
-// network go in with chat_tls_feed, bytes for the network come out of
-// t->out, and the application's bytes go through chat_tls_write and t->app.
+// a tls 1.3 client (rfc 8446) without sockets: network bytes go in with
+// chat_tls_feed and come out of t->out; application bytes go through
+// chat_tls_write and t->app.
 //
-// it offers one suite, TLS_CHACHA20_POLY1305_SHA256, and one group, x25519,
-// and builds them from portable code, so the same client runs on linux and
-// windows. it does not check the server's certificate: the chat inside is
-// sealed with noise to the server key in the invite, so tls here only makes
-// the traffic https. a proxy that opens tls on the way learns nothing more
-// than that.
+// one suite (TLS_CHACHA20_POLY1305_SHA256) and one group (x25519), built
+// from portable code so linux and windows run the same client. the server's
+// certificate is not checked: the chat inside is sealed with noise to the
+// server key in the invite.
 
 import "std/mem";
 import "cryptex/hash/sha2";
 import "cryptex/ecc/curve25519";
-import "chat/proto/noise";
-import "chat/proto/wire";
+import "chatlite/shared/noise";
+import "chatlite/shared/wire";
 
 export const TLS_HELLO: int32 = 1;     // client hello sent, waiting for the server hello
 export const TLS_SHAKE: int32 = 2;     // reading the server's encrypted handshake
@@ -56,7 +54,9 @@ export struct ChatTls {
 
 // ---- sha-256, hmac and hkdf on cryptex's portable block function
 
-export fn chat_sha_init(h: ChatSha*) { crx_sha256_init(&h->s); }
+export fn chat_sha_init(h: ChatSha*) {
+  crx_sha256_init(&h->s);
+}
 
 export fn chat_sha_update(h: ChatSha*, p: uint8*, n: int64) {
   var s: CrxSha256* = &h->s;
@@ -64,7 +64,9 @@ export fn chat_sha_update(h: ChatSha*, p: uint8*, n: int64) {
   var pos: int64 = 0;
   while (pos < n) {
     var take: int64 = 64 - s->buflen;
-    if (take > n - pos) { take = n - pos; }
+    if (take > n - pos) {
+      take = n - pos;
+    }
     memcpy((rawptr)&s->buf[s->buflen], (rawptr)&p[pos], take);
     s->buflen = s->buflen + take;
     pos = pos + take;
@@ -84,12 +86,20 @@ export fn chat_sha_peek(h: ChatSha*, out: uint8*) {
   s->buf[i] = (uint8)128;
   i = i + 1;
   if (i > 56) {
-    while (i < 64) { s->buf[i] = (uint8)0; i = i + 1; }
+    while (i < 64) {
+      s->buf[i] = (uint8)0;
+      i = i + 1;
+    }
     crx_sha256_block_sw(s, &s->buf[0]);
     i = 0;
   }
-  while (i < 56) { s->buf[i] = (uint8)0; i = i + 1; }
-  for k: int64 in 0..8 { s->buf[56 + k] = (uint8)((bits >> (uint64)(56 - k * 8)) & (uint64)255); }
+  while (i < 56) {
+    s->buf[i] = (uint8)0;
+    i = i + 1;
+  }
+  for k: int64 in 0..8 {
+    s->buf[56 + k] = (uint8)((bits >> (uint64)(56 - k * 8)) & (uint64)255);
+  }
   crx_sha256_block_sw(s, &s->buf[0]);
   for j: int64 in 0..8 {
     var v: uint32 = s->h[j];
@@ -108,7 +118,8 @@ export fn chat_sha256(out: uint8*, p: uint8*, n: int64) {
   chat_sha_peek(&h, out);
 }
 
-export fn chat_hmac256(out: uint8*, key: uint8*, kn: int64, a: uint8*, an: int64, b: uint8*, bn: int64) {
+export fn chat_hmac256(out: uint8*, key: uint8*, kn: int64, a: uint8*, an: int64, b: uint8*,
+    bn: int64) {
   var pad: uint8[64];
   var k: uint8[32];
   var kp: uint8* = key;
@@ -120,17 +131,25 @@ export fn chat_hmac256(out: uint8*, key: uint8*, kn: int64, a: uint8*, an: int64
   }
   for i: int64 in 0..64 {
     var v: uint8 = (uint8)0;
-    if (i < kl) { v = kp[i]; }
+    if (i < kl) {
+      v = kp[i];
+    }
     pad[i] = v ^ (uint8)0x36;
   }
   var h: ChatSha;
   var inner: uint8[32];
   chat_sha_init(&h);
   chat_sha_update(&h, &pad[0], 64);
-  if (an > 0) { chat_sha_update(&h, a, an); }
-  if (bn > 0) { chat_sha_update(&h, b, bn); }
+  if (an > 0) {
+    chat_sha_update(&h, a, an);
+  }
+  if (bn > 0) {
+    chat_sha_update(&h, b, bn);
+  }
   chat_sha_peek(&h, &inner[0]);
-  for i: int64 in 0..64 { pad[i] = pad[i] ^ (uint8)(0x36 ^ 0x5c); }
+  for i: int64 in 0..64 {
+    pad[i] = pad[i] ^ (uint8)(0x36 ^ 0x5c);
+  }
   chat_sha_init(&h);
   chat_sha_update(&h, &pad[0], 64);
   chat_sha_update(&h, &inner[0], 32);
@@ -151,13 +170,19 @@ fn expand_label(out: uint8*, n: int64, secret: uint8*, label: string, ctx: uint8
   info[2] = (uint8)(6 + (int64)label.length);
   at = 3;
   var pre: string = "tls13 ";
-  for i: int64 in 0..6 { info[at + i] = pre.chars[i]; }
+  for i: int64 in 0..6 {
+    info[at + i] = pre.chars[i];
+  }
   at = at + 6;
-  for i: int64 in 0..(int64)label.length { info[at + i] = label.chars[i]; }
+  for i: int64 in 0..(int64)label.length {
+    info[at + i] = label.chars[i];
+  }
   at = at + (int64)label.length;
   info[at] = (uint8)cn;
   at = at + 1;
-  if (cn > 0) { memcpy((rawptr)&info[at], (rawptr)ctx, cn); }
+  if (cn > 0) {
+    memcpy((rawptr)&info[at], (rawptr)ctx, cn);
+  }
   at = at + cn;
   var one: uint8[1];
   one[0] = (uint8)1;
@@ -196,12 +221,16 @@ fn nonce_of(k: Keys*, out: uint8*) {
 // ---- records
 
 fn put_be(b: ChatBuf*, v: int64, n: int64) {
-  for i: int64 in 0..n { chat_put_u8(b, (v >> ((n - 1 - i) * 8)) & 255); }
+  for i: int64 in 0..n {
+    chat_put_u8(b, (v >> ((n - 1 - i) * 8)) & 255);
+  }
 }
 
 fn be(p: uint8*, n: int64) -> int64 {
   var v: int64 = 0;
-  for i: int64 in 0..n { v = (v << 8) | (int64)p[i]; }
+  for i: int64 in 0..n {
+    v = (v << 8) | (int64)p[i];
+  }
   return v;
 }
 
@@ -214,7 +243,9 @@ fn plain_record(t: ChatTls*, kind: int64, p: uint8*, n: int64) {
 
 fn sealed_record(t: ChatTls*, kind: int64, p: uint8*, n: int64) {
   var inner: uint8* = (uint8*)malloc(n + 1);
-  if (n > 0) { memcpy((rawptr)inner, (rawptr)p, n); }
+  if (n > 0) {
+    memcpy((rawptr)inner, (rawptr)p, n);
+  }
   inner[n] = (uint8)kind;
   var clen: int64 = n + 1 + 16;
   var head: uint8[5];
@@ -253,7 +284,9 @@ fn ext(b: ChatBuf*, kind: int64, body: ChatBuf*) {
 fn is_ip(host: string) -> bool {
   for i: int64 in 0..(int64)host.length {
     var c: int32 = (int32)(uint8)host.chars[i];
-    if (!((c >= 48 && c <= 57) || c == 46 || c == 58)) { return false; }
+    if (!((c >= 48 && c <= 57) || c == 46 || c == 58)) {
+      return false;
+    }
   }
   return true;
 }
@@ -288,7 +321,9 @@ export fn chat_tls_start(t: ChatTls*, host: string) {
   ext(&e, 10, &x);
   var sigs: int64[8] = [0x0807, 0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501];
   put_be(&x, 16, 2);
-  for i: int64 in 0..8 { put_be(&x, sigs[i], 2); }
+  for i: int64 in 0..8 {
+    put_be(&x, sigs[i], 2);
+  }
   ext(&e, 13, &x);
   var alpn: string = "http/1.1";
   put_be(&x, (int64)alpn.length + 1, 2);
@@ -361,8 +396,12 @@ fn server_hello(t: ChatTls*, m: uint8*, n: int64) {
       fail(t, 13);
       return;
     }
-    if (kind == 43 && len == 2 && be(d, 2) == 0x0304) { tls13 = true; }
-    if (kind == 51 && len == 36 && be(d, 2) == 0x001d && be(&d[2], 2) == 32) { share = &d[4]; }
+    if (kind == 43 && len == 2 && be(d, 2) == 0x0304) {
+      tls13 = true;
+    }
+    if (kind == 51 && len == 36 && be(d, 2) == 0x001d && be(&d[2], 2) == 32) {
+      share = &d[4];
+    }
     at = at + 4 + len;
   }
   if (!tls13 || share == 0) {
@@ -457,7 +496,9 @@ fn handshakes(t: ChatTls*) {
   while (t->state != TLS_FAILED && at + 4 <= t->hsb.n) {
     var m: uint8* = &t->hsb.p[at];
     var len: int64 = be(&m[1], 3);
-    if (at + 4 + len > t->hsb.n) { break; }
+    if (at + 4 + len > t->hsb.n) {
+      break;
+    }
     var kind: int64 = (int64)m[0];
     if (t->state == TLS_HELLO) {
       if (kind != 2) {
@@ -489,7 +530,9 @@ fn handshakes(t: ChatTls*) {
 }
 
 fn record(t: ChatTls*, kind: int64, head: uint8*, body: uint8*, n: int64) {
-  if (kind == REC_CCS) { return; }
+  if (kind == REC_CCS) {
+    return;
+  }
   if (t->state == TLS_HELLO) {
     if (kind == REC_ALERT) {
       fail(t, 30);
@@ -517,7 +560,9 @@ fn record(t: ChatTls*, kind: int64, head: uint8*, body: uint8*, n: int64) {
   }
   t->rd.seq = t->rd.seq + (uint64)1;
   var len: int64 = n - 16;
-  while (len > 0 && plain[len - 1] == (uint8)0) { len = len - 1; }
+  while (len > 0 && plain[len - 1] == (uint8)0) {
+    len = len - 1;
+  }
   if (len == 0) {
     free((rawptr)plain);
     fail(t, 34);
@@ -529,9 +574,17 @@ fn record(t: ChatTls*, kind: int64, head: uint8*, body: uint8*, n: int64) {
     chat_put_bytes(&t->hsb, plain, len);
     handshakes(t);
   } else if (inner == REC_APP) {
-    if (t->state == TLS_OPEN) { chat_put_bytes(&t->app, plain, len); } else { fail(t, 35); }
+    if (t->state == TLS_OPEN) {
+      chat_put_bytes(&t->app, plain, len);
+    } else {
+      fail(t, 35);
+    }
   } else if (inner == REC_ALERT) {
-    if (len >= 2 && plain[1] == (uint8)0) { t->state = TLS_CLOSED; } else { fail(t, 36); }
+    if (len >= 2 && plain[1] == (uint8)0) {
+      t->state = TLS_CLOSED;
+    } else {
+      fail(t, 36);
+    }
   } else {
     fail(t, 37);
   }
@@ -549,7 +602,9 @@ export fn chat_tls_feed(t: ChatTls*, p: uint8*, n: int64) -> bool {
       fail(t, 38);
       break;
     }
-    if (at + 5 + len > t->inb.n) { break; }
+    if (at + 5 + len > t->inb.n) {
+      break;
+    }
     record(t, (int64)head[0], head, &head[5], len);
     at = at + 5 + len;
   }
@@ -559,11 +614,15 @@ export fn chat_tls_feed(t: ChatTls*, p: uint8*, n: int64) -> bool {
 
 // seals application bytes into t->out. only once open.
 export fn chat_tls_write(t: ChatTls*, p: uint8*, n: int64) {
-  if (t->state != TLS_OPEN) { return; }
+  if (t->state != TLS_OPEN) {
+    return;
+  }
   var at: int64 = 0;
   while (at < n) {
     var k: int64 = n - at;
-    if (k > RECORD_MAX) { k = RECORD_MAX; }
+    if (k > RECORD_MAX) {
+      k = RECORD_MAX;
+    }
     sealed_record(t, REC_APP, &p[at], k);
     at = at + k;
   }

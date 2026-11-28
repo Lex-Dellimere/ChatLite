@@ -2,23 +2,32 @@
 // cryptex), tampering, and a full handshake. runs on linux and windows.
 import "std/io";
 import "std/mem";
-import "chat/proto/noise";
+import "chatlite/shared/noise";
 
 var fails: int32 = 0;
 
 fn check(name: string, ok: bool) {
-  if (ok) { println("ok   {name}"); } else { println("FAIL {name}"); fails = fails + 1; }
+  if (ok) {
+    println("ok   {name}");
+  } else {
+    println("FAIL {name}");
+    fails = fails + 1;
+  }
 }
 
 fn hexdigit(v: int32) -> uint8 {
-  if (v < 10) { return (uint8)(48 + v); }
+  if (v < 10) {
+    return (uint8)(48 + v);
+  }
   return (uint8)(87 + v);
 }
 
 fn main() -> int32 {
   // a fixed answer, the same on every system
   var key: uint8[32];
-  for i: int64 in 0..32 { key[i] = (uint8)i; }
+  for i: int64 in 0..32 {
+    key[i] = (uint8)i;
+  }
   var msg: string = "hello team";
   var out: uint8[64];
   chat_seal(&out[0], &key[0], (uint64)3, (uint8*)0, 0, msg.chars, (int64)msg.length);
@@ -36,9 +45,11 @@ fn main() -> int32 {
   var back: uint8[64];
   check("opens", chat_open(&back[0], &key[0], (uint64)3, (uint8*)0, 0, &out[0], 26));
   out[4] = out[4] ^ (uint8)1;
-  check("refuses a changed byte", !chat_open(&back[0], &key[0], (uint64)3, (uint8*)0, 0, &out[0], 26));
+  check("refuses a changed byte",
+      !chat_open(&back[0], &key[0], (uint64)3, (uint8*)0, 0, &out[0], 26));
   out[4] = out[4] ^ (uint8)1;
-  check("refuses the wrong counter", !chat_open(&back[0], &key[0], (uint64)4, (uint8*)0, 0, &out[0], 26));
+  check("refuses the wrong counter",
+      !chat_open(&back[0], &key[0], (uint64)4, (uint8*)0, 0, &out[0], 26));
 
   // handshake
   var ssk: uint8[32];
@@ -85,8 +96,11 @@ fn main() -> int32 {
   var opened: uint8[64];
   chat_cipher_seal(&ctx, &sealed[0], msg.chars, (int64)msg.length);
   check("transport opens", chat_cipher_open(&srx, &opened[0], &sealed[0], (int64)msg.length + 16));
-  check("transport refuses a replay", !chat_cipher_open(&srx, &opened[0], &sealed[0], (int64)msg.length + 16));
+  check("transport refuses a replay",
+      !chat_cipher_open(&srx, &opened[0], &sealed[0], (int64)msg.length + 16));
 
-  if (fails == 0) { println("all passed"); }
+  if (fails == 0) {
+    println("all passed");
+  }
   return fails;
 }

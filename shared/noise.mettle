@@ -1,12 +1,10 @@
-// the handshake and the cipher both programs speak: Noise_IK_25519_ChaChaPoly_BLAKE2b.
+// Noise_IK_25519_ChaChaPoly_BLAKE2b, and the chacha20-poly1305 tls uses too.
 //
-// the client knows the server's public key from its invite, so the first
-// message already proves who the server is and carries the client's own key.
-// after two messages each side holds a key for each direction.
+// the client knows the server's public key from its invite; after two
+// messages each side holds a key for each direction.
 //
-// the cipher and the hash are built from cryptex's portable parts. its
-// assembly paths take arguments in the linux registers, so a windows build
-// that called them would crash.
+// built from cryptex's portable parts: its x86-64 assembly takes arguments
+// in the linux registers and breaks a windows build.
 
 import "std/mem";
 import "std/random";
@@ -15,8 +13,6 @@ import "cryptex/hash/blake2b";
 import "cryptex/cipher/chacha";
 import "cryptex/cipher/poly1305";
 
-export const CHAT_KEY: int64 = 32;
-export const CHAT_HASH: int64 = 64;
 export const CHAT_TAG: int64 = 16;
 // e, s sealed, an empty payload sealed
 export const CHAT_MSG1: int64 = 32 + 48 + 16;
@@ -59,20 +55,28 @@ export fn chat_keypair(sk: uint8*, pk: uint8*) {
 }
 
 export fn chat_wipe(p: uint8*, n: int64) {
-  for i: int64 in 0..n { p[i] = (uint8)0; }
+  for i: int64 in 0..n {
+    p[i] = (uint8)0;
+  }
 }
 
 export fn chat_same(a: uint8*, b: uint8*, n: int64) -> bool {
   var d: uint8 = (uint8)0;
-  for i: int64 in 0..n { d = d | (a[i] ^ b[i]); }
+  for i: int64 in 0..n {
+    d = d | (a[i] ^ b[i]);
+  }
   return d == (uint8)0;
 }
 
 fn hash2(out: uint8*, a: uint8*, an: int64, b: uint8*, bn: int64) {
   var s: CrxBlake2b;
   crx_blake2b_init(&s, 64, (uint8*)0, 0);
-  if (an > 0) { crx_blake2b_update(&s, a, an); }
-  if (bn > 0) { crx_blake2b_update(&s, b, bn); }
+  if (an > 0) {
+    crx_blake2b_update(&s, a, an);
+  }
+  if (bn > 0) {
+    crx_blake2b_update(&s, b, bn);
+  }
   crx_blake2b_final(&s, out);
 }
 
@@ -82,16 +86,24 @@ fn hmac(out: uint8*, key: uint8*, kn: int64, a: uint8*, an: int64, b: uint8*, bn
   var inner: uint8[64];
   for i: int64 in 0..128 {
     var k: uint8 = (uint8)0;
-    if (i < kn) { k = key[i]; }
+    if (i < kn) {
+      k = key[i];
+    }
     pad[i] = k ^ (uint8)0x36;
   }
   var s: CrxBlake2b;
   crx_blake2b_init(&s, 64, (uint8*)0, 0);
   crx_blake2b_update(&s, &pad[0], 128);
-  if (an > 0) { crx_blake2b_update(&s, a, an); }
-  if (bn > 0) { crx_blake2b_update(&s, b, bn); }
+  if (an > 0) {
+    crx_blake2b_update(&s, a, an);
+  }
+  if (bn > 0) {
+    crx_blake2b_update(&s, b, bn);
+  }
   crx_blake2b_final(&s, &inner[0]);
-  for i: int64 in 0..128 { pad[i] = pad[i] ^ (uint8)(0x36 ^ 0x5c); }
+  for i: int64 in 0..128 {
+    pad[i] = pad[i] ^ (uint8)(0x36 ^ 0x5c);
+  }
   crx_blake2b_init(&s, 64, (uint8*)0, 0);
   crx_blake2b_update(&s, &pad[0], 128);
   crx_blake2b_update(&s, &inner[0], 64);
@@ -113,18 +125,26 @@ fn hkdf2(ck: uint8*, ikm: uint8*, n: int64, o1: uint8*, o2: uint8*) {
 }
 
 fn nonce_of(out: uint8*, n: uint64) {
-  for i: int64 in 0..4 { out[i] = (uint8)0; }
-  for i: int64 in 0..8 { out[4 + i] = (uint8)((n >> (uint64)(i * 8)) & (uint64)255); }
+  for i: int64 in 0..4 {
+    out[i] = (uint8)0;
+  }
+  for i: int64 in 0..8 {
+    out[4 + i] = (uint8)((n >> (uint64)(i * 8)) & (uint64)255);
+  }
 }
 
 fn put64(out: uint8*, v: uint64) {
-  for i: int64 in 0..8 { out[i] = (uint8)((v >> (uint64)(i * 8)) & (uint64)255); }
+  for i: int64 in 0..8 {
+    out[i] = (uint8)((v >> (uint64)(i * 8)) & (uint64)255);
+  }
 }
 
 fn mac_pad(p: CrxPoly1305*, n: int64) {
   var zero: uint8[16];
   var r: int64 = n % 16;
-  if (r != 0) { crx_poly1305_update(p, &zero[0], 16 - r); }
+  if (r != 0) {
+    crx_poly1305_update(p, &zero[0], 16 - r);
+  }
 }
 
 fn tag_of(tag: uint8*, otk: uint8*, ad: uint8*, adn: int64, ct: uint8*, n: int64) {
@@ -132,9 +152,13 @@ fn tag_of(tag: uint8*, otk: uint8*, ad: uint8*, adn: int64, ct: uint8*, n: int64
   var lens: uint8[16];
   crx_poly1305_init(&p, otk);
   crx_poly1305_use_generic(&p);
-  if (adn > 0) { crx_poly1305_update(&p, ad, adn); }
+  if (adn > 0) {
+    crx_poly1305_update(&p, ad, adn);
+  }
   mac_pad(&p, adn);
-  if (n > 0) { crx_poly1305_update(&p, ct, n); }
+  if (n > 0) {
+    crx_poly1305_update(&p, ct, n);
+  }
   mac_pad(&p, n);
   put64(&lens[0], (uint64)adn);
   put64(&lens[8], (uint64)n);
@@ -149,8 +173,12 @@ fn stream_xor(out: uint8*, inp: uint8*, n: int64, key: uint8*, nonce: uint8*) {
   while (pos < n) {
     crx_chacha20_block(key, ctr, nonce, &ks[0]);
     var take: int64 = n - pos;
-    if (take > 64) { take = 64; }
-    for i: int64 in 0..take { out[pos + i] = inp[pos + i] ^ ks[i]; }
+    if (take > 64) {
+      take = 64;
+    }
+    for i: int64 in 0..take {
+      out[pos + i] = inp[pos + i] ^ ks[i];
+    }
     pos = pos + take;
     ctr = ctr + (uint32)1;
   }
@@ -158,7 +186,8 @@ fn stream_xor(out: uint8*, inp: uint8*, n: int64, key: uint8*, nonce: uint8*) {
 }
 
 // chacha20-poly1305 as in rfc 8439 with a 12-byte nonce; out gets n + 16 bytes and may equal plain.
-export fn chat_seal_iv(out: uint8*, key: uint8*, nonce: uint8*, ad: uint8*, adn: int64, plain: uint8*, n: int64) {
+export fn chat_seal_iv(out: uint8*, key: uint8*, nonce: uint8*, ad: uint8*, adn: int64,
+    plain: uint8*, n: int64) {
   var block: uint8[64];
   crx_chacha20_block(key, (uint32)0, nonce, &block[0]);
   stream_xor(out, plain, n, key, nonce);
@@ -167,27 +196,34 @@ export fn chat_seal_iv(out: uint8*, key: uint8*, nonce: uint8*, ad: uint8*, adn:
 }
 
 // opens n bytes of sealed text (tag included) into out, n - 16 bytes; false if it was changed.
-export fn chat_open_iv(out: uint8*, key: uint8*, nonce: uint8*, ad: uint8*, adn: int64, sealed: uint8*, n: int64) -> bool {
-  if (n < CHAT_TAG) { return false; }
+export fn chat_open_iv(out: uint8*, key: uint8*, nonce: uint8*, ad: uint8*, adn: int64,
+    sealed: uint8*, n: int64) -> bool {
+  if (n < CHAT_TAG) {
+    return false;
+  }
   var block: uint8[64];
   var tag: uint8[16];
   var m: int64 = n - CHAT_TAG;
   crx_chacha20_block(key, (uint32)0, nonce, &block[0]);
   tag_of(&tag[0], &block[0], ad, adn, sealed, m);
   chat_wipe(&block[0], 64);
-  if (!chat_same(&tag[0], &sealed[m], 16)) { return false; }
+  if (!chat_same(&tag[0], &sealed[m], 16)) {
+    return false;
+  }
   stream_xor(out, sealed, m, key, nonce);
   return true;
 }
 
 // the same with noise's nonce: four zero bytes and a little-endian counter
-export fn chat_seal(out: uint8*, key: uint8*, n64: uint64, ad: uint8*, adn: int64, plain: uint8*, n: int64) {
+export fn chat_seal(out: uint8*, key: uint8*, n64: uint64, ad: uint8*, adn: int64, plain: uint8*,
+    n: int64) {
   var nonce: uint8[12];
   nonce_of(&nonce[0], n64);
   chat_seal_iv(out, key, &nonce[0], ad, adn, plain, n);
 }
 
-export fn chat_open(out: uint8*, key: uint8*, n64: uint64, ad: uint8*, adn: int64, sealed: uint8*, n: int64) -> bool {
+export fn chat_open(out: uint8*, key: uint8*, n64: uint64, ad: uint8*, adn: int64, sealed: uint8*,
+    n: int64) -> bool {
   var nonce: uint8[12];
   nonce_of(&nonce[0], n64);
   return chat_open_iv(out, key, &nonce[0], ad, adn, sealed, n);
@@ -199,7 +235,9 @@ export fn chat_cipher_seal(c: ChatCipher*, out: uint8*, plain: uint8*, n: int64)
 }
 
 export fn chat_cipher_open(c: ChatCipher*, out: uint8*, sealed: uint8*, n: int64) -> bool {
-  if (!chat_open(out, &c->key[0], c->n, (uint8*)0, 0, sealed, n)) { return false; }
+  if (!chat_open(out, &c->key[0], c->n, (uint8*)0, 0, sealed, n)) {
+    return false;
+  }
   c->n = c->n + (uint64)1;
   return true;
 }
@@ -238,7 +276,9 @@ fn seal_hash(st: ChatNoise*, out: uint8*, p: uint8*, n: int64) -> int64 {
 }
 
 fn open_hash(st: ChatNoise*, out: uint8*, c: uint8*, n: int64) -> bool {
-  if (!chat_open(out, &st->k[0], st->n, &st->h[0], 64, c, n)) { return false; }
+  if (!chat_open(out, &st->k[0], st->n, &st->h[0], 64, c, n)) {
+    return false;
+  }
   st->n = st->n + (uint64)1;
   mix_hash(st, c, n);
   return true;
@@ -247,8 +287,12 @@ fn open_hash(st: ChatNoise*, out: uint8*, c: uint8*, n: int64) -> bool {
 // rs is the server's public key; both sides pass it, the server its own.
 export fn chat_noise_init(st: ChatNoise*, s_sk: uint8*, rs: uint8*) {
   var b: uint8* = (uint8*)st;
-  for i: int64 in 0..(int64)sizeof(ChatNoise) { b[i] = (uint8)0; }
-  for i: int64 in 0..(int64)NAME.length { st->h[i] = NAME.chars[i]; }
+  for i: int64 in 0..(int64)sizeof(ChatNoise) {
+    b[i] = (uint8)0;
+  }
+  for i: int64 in 0..(int64)NAME.length {
+    st->h[i] = NAME.chars[i];
+  }
   memcpy((rawptr)&st->ck[0], (rawptr)&st->h[0], 64);
   mix_hash(st, PROLOGUE.chars, (int64)PROLOGUE.length);
   memcpy((rawptr)&st->s_sk[0], (rawptr)s_sk, 32);
@@ -272,13 +316,17 @@ export fn chat_noise_write1(st: ChatNoise*, out: uint8*) -> int64 {
 
 // server: reads the client's message and learns its key (st->rs afterwards).
 export fn chat_noise_read1(st: ChatNoise*, m: uint8*, n: int64) -> bool {
-  if (n != CHAT_MSG1) { return false; }
+  if (n != CHAT_MSG1) {
+    return false;
+  }
   var empty: uint8[1];
   memcpy((rawptr)&st->re[0], (rawptr)m, 32);
   mix_hash(st, &st->re[0], 32);
   dh_mix(st, &st->s_sk[0], &st->re[0]);
   var rs: uint8[32];
-  if (!open_hash(st, &rs[0], &m[32], 48)) { return false; }
+  if (!open_hash(st, &rs[0], &m[32], 48)) {
+    return false;
+  }
   memcpy((rawptr)&st->rs[0], (rawptr)&rs[0], 32);
   dh_mix(st, &st->s_sk[0], &st->rs[0]);
   return open_hash(st, &empty[0], &m[80], 16);
@@ -295,7 +343,9 @@ export fn chat_noise_write2(st: ChatNoise*, out: uint8*) -> int64 {
 }
 
 export fn chat_noise_read2(st: ChatNoise*, m: uint8*, n: int64) -> bool {
-  if (n != CHAT_MSG2) { return false; }
+  if (n != CHAT_MSG2) {
+    return false;
+  }
   var empty: uint8[1];
   memcpy((rawptr)&st->re[0], (rawptr)m, 32);
   mix_hash(st, &st->re[0], 32);
@@ -321,7 +371,9 @@ export fn chat_noise_split(st: ChatNoise*, initiator: bool, tx: ChatCipher*, rx:
   chat_wipe(&o1[0], 64);
   chat_wipe(&o2[0], 64);
   var b: uint8* = (uint8*)st;
-  for i: int64 in 0..(int64)sizeof(ChatNoise) { b[i] = (uint8)0; }
+  for i: int64 in 0..(int64)sizeof(ChatNoise) {
+    b[i] = (uint8)0;
+  }
 }
 
 fn split_keys(st: ChatNoise*, o1: uint8*, o2: uint8*) {

@@ -1,11 +1,9 @@
-// the chat inside https: an http/1.1 request that upgrades to a websocket
-// (rfc 6455), then the chat's own frames as the payload of binary websocket
-// messages. the websocket is a byte pipe here: a payload may hold part of a
-// chat frame or several.
+// http/1.1 upgrade to a websocket (rfc 6455). the websocket is used as a
+// byte pipe: one payload may hold part of a chat frame or several.
 
 import "std/mem";
-import "chat/proto/wire";
-import "chat/proto/noise";
+import "chatlite/shared/wire";
+import "chatlite/shared/noise";
 
 export const CHAT_WS_PATH: string = "/chat";
 
@@ -23,15 +21,23 @@ export fn chat_base64(out: uint8*, p: uint8*, n: int64) -> int64 {
     var a: int64 = (int64)p[i];
     var b: int64 = 0;
     var c: int64 = 0;
-    if (i + 1 < n) { b = (int64)p[i + 1]; }
-    if (i + 2 < n) { c = (int64)p[i + 2]; }
+    if (i + 1 < n) {
+      b = (int64)p[i + 1];
+    }
+    if (i + 2 < n) {
+      c = (int64)p[i + 2];
+    }
     var v: int64 = (a << 16) | (b << 8) | c;
     out[o] = B64.chars[(v >> 18) & 63];
     out[o + 1] = B64.chars[(v >> 12) & 63];
     out[o + 2] = B64.chars[(v >> 6) & 63];
     out[o + 3] = B64.chars[v & 63];
-    if (i + 1 >= n) { out[o + 2] = (uint8)61; }
-    if (i + 2 >= n) { out[o + 3] = (uint8)61; }
+    if (i + 1 >= n) {
+      out[o + 2] = (uint8)61;
+    }
+    if (i + 2 >= n) {
+      out[o + 3] = (uint8)61;
+    }
     o = o + 4;
     i = i + 3;
   }
@@ -42,7 +48,9 @@ export fn chat_base64(out: uint8*, p: uint8*, n: int64) -> int64 {
 export fn chat_ws_frame(out: ChatBuf*, p: uint8*, n: int64, mask: bool) {
   chat_put_u8(out, 0x82);
   var m: int64 = 0;
-  if (mask) { m = 0x80; }
+  if (mask) {
+    m = 0x80;
+  }
   if (n < 126) {
     chat_put_u8(out, m | n);
   } else if (n < 65536) {
@@ -51,7 +59,9 @@ export fn chat_ws_frame(out: ChatBuf*, p: uint8*, n: int64, mask: bool) {
     chat_put_u8(out, n & 255);
   } else {
     chat_put_u8(out, m | 127);
-    for i: int64 in 0..8 { chat_put_u8(out, (n >> ((7 - i) * 8)) & 255); }
+    for i: int64 in 0..8 {
+      chat_put_u8(out, (n >> ((7 - i) * 8)) & 255);
+    }
   }
   if (!mask) {
     chat_put_bytes(out, p, n);
@@ -60,8 +70,12 @@ export fn chat_ws_frame(out: ChatBuf*, p: uint8*, n: int64, mask: bool) {
   var key: uint8[4];
   chat_random(&key[0], 4);
   chat_put_bytes(out, &key[0], 4);
-  if (!chat_buf_reserve(out, n)) { return; }
-  for i: int64 in 0..n { out->p[out->n + i] = p[i] ^ key[i & 3]; }
+  if (!chat_buf_reserve(out, n)) {
+    return;
+  }
+  for i: int64 in 0..n {
+    out->p[out->n + i] = p[i] ^ key[i & 3];
+  }
   out->n = out->n + n;
 }
 
@@ -76,13 +90,16 @@ fn control(out: ChatBuf*, op: int64, p: uint8*, n: int64, mask: bool) {
   var key: uint8[4];
   chat_random(&key[0], 4);
   chat_put_bytes(out, &key[0], 4);
-  for i: int64 in 0..n { chat_put_u8(out, (int64)(p[i] ^ key[i & 3])); }
+  for i: int64 in 0..n {
+    chat_put_u8(out, (int64)(p[i] ^ key[i & 3]));
+  }
 }
 
 // takes websocket bytes: the payload of data messages goes to app, the answer
 // to a ping into reply. returns false on a frame that breaks the protocol.
 // after a close, w->closed is set and the close is answered.
-export fn chat_ws_take(w: ChatWs*, p: uint8*, n: int64, app: ChatBuf*, reply: ChatBuf*, mask_replies: bool) -> bool {
+export fn chat_ws_take(w: ChatWs*, p: uint8*, n: int64, app: ChatBuf*, reply: ChatBuf*,
+    mask_replies: bool) -> bool {
   chat_put_bytes(&w->raw, p, n);
   var at: int64 = 0;
   var ok: bool = true;
@@ -93,13 +110,19 @@ export fn chat_ws_take(w: ChatWs*, p: uint8*, n: int64, app: ChatBuf*, reply: Ch
     var len: int64 = (int64)(f[1] & (uint8)127);
     var head: int64 = 2;
     if (len == 126) {
-      if (at + 4 > w->raw.n) { break; }
+      if (at + 4 > w->raw.n) {
+        break;
+      }
       len = ((int64)f[2] << 8) | (int64)f[3];
       head = 4;
     } else if (len == 127) {
-      if (at + 10 > w->raw.n) { break; }
+      if (at + 10 > w->raw.n) {
+        break;
+      }
       len = 0;
-      for i: int64 in 0..8 { len = (len << 8) | (int64)f[2 + i]; }
+      for i: int64 in 0..8 {
+        len = (len << 8) | (int64)f[2 + i];
+      }
       head = 10;
     }
     if (len < 0 || len > 16777216) {
@@ -107,11 +130,17 @@ export fn chat_ws_take(w: ChatWs*, p: uint8*, n: int64, app: ChatBuf*, reply: Ch
       break;
     }
     var key: uint8* = &f[head];
-    if (masked) { head = head + 4; }
-    if (at + head + len > w->raw.n) { break; }
+    if (masked) {
+      head = head + 4;
+    }
+    if (at + head + len > w->raw.n) {
+      break;
+    }
     var d: uint8* = &f[head];
     if (masked) {
-      for i: int64 in 0..len { d[i] = d[i] ^ key[i & 3]; }
+      for i: int64 in 0..len {
+        d[i] = d[i] ^ key[i & 3];
+      }
     }
     if (op == 0 || op == 1 || op == 2) {
       chat_put_bytes(app, d, len);
@@ -142,13 +171,18 @@ export fn chat_ws_free(w: ChatWs*) {
 // where the head of an http message ends (after the blank line), or -1
 export fn chat_http_end(p: uint8*, n: int64) -> int64 {
   for i: int64 in 3..n {
-    if (p[i - 3] == (uint8)13 && p[i - 2] == (uint8)10 && p[i - 1] == (uint8)13 && p[i] == (uint8)10) { return i + 1; }
+    if (p[i - 3] == (uint8)13 && p[i - 2] == (uint8)10 && p[i - 1] == (uint8)13 &&
+        p[i] == (uint8)10) {
+      return i + 1;
+    }
   }
   return -1;
 }
 
 fn lower(c: uint8) -> uint8 {
-  if (c >= (uint8)65 && c <= (uint8)90) { return c + (uint8)32; }
+  if (c >= (uint8)65 && c <= (uint8)90) {
+    return c + (uint8)32;
+  }
   return c;
 }
 
@@ -158,18 +192,26 @@ export fn chat_http_header(p: uint8*, n: int64, name: string) -> string {
   var at: int64 = 0;
   while (at < n) {
     var z: int64 = at;
-    while (z < n && p[z] != (uint8)10) { z = z + 1; }
+    while (z < n && p[z] != (uint8)10) {
+      z = z + 1;
+    }
     var e: int64 = z;
-    if (e > at && p[e - 1] == (uint8)13) { e = e - 1; }
+    if (e > at && p[e - 1] == (uint8)13) {
+      e = e - 1;
+    }
     var k: int64 = (int64)name.length;
     if (e - at > k && p[at + k] == (uint8)58) {
       var same: bool = true;
       for i: int64 in 0..k {
-        if (lower(p[at + i]) != lower(name.chars[i])) { same = false; }
+        if (lower(p[at + i]) != lower(name.chars[i])) {
+          same = false;
+        }
       }
       if (same) {
         var v: int64 = at + k + 1;
-        while (v < e && (p[v] == (uint8)32 || p[v] == (uint8)9)) { v = v + 1; }
+        while (v < e && (p[v] == (uint8)32 || p[v] == (uint8)9)) {
+          v = v + 1;
+        }
         var s: string = "";
         if (e > v) {
           s.chars = (cstring)&p[v];
@@ -191,12 +233,21 @@ export fn chat_http_has(value: string, word: string) -> bool {
   while (i + k <= n) {
     var same: bool = true;
     for j: int64 in 0..k {
-      if (lower(value.chars[i + j]) != lower(word.chars[j])) { same = false; }
+      if (lower(value.chars[i + j]) != lower(word.chars[j])) {
+        same = false;
+      }
     }
-    if (same) { return true; }
+    if (same) {
+      return true;
+    }
     i = i + 1;
   }
   return false;
+}
+
+fn put_line(b: ChatBuf*, s: string) {
+  chat_put_bytes(b, s.chars, (int64)s.length);
+  chat_put_bytes(b, "\r\n".chars, 2);
 }
 
 // the client's upgrade request
@@ -209,7 +260,15 @@ export fn chat_ws_request(out: ChatBuf*, host: string, port: int32) {
   k.chars = (cstring)&key[0];
   k.length = (uint64)24;
   var hp: string = "{host}";
-  if (port != 443) { hp = "{host}:{port}"; }
-  var req: string = "GET {CHAT_WS_PATH} HTTP/1.1\r\nHost: {hp}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {k}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: chat\r\n\r\n";
-  chat_put_bytes(out, req.chars, (int64)req.length);
+  if (port != 443) {
+    hp = "{host}:{port}";
+  }
+  put_line(out, "GET {CHAT_WS_PATH} HTTP/1.1");
+  put_line(out, "Host: {hp}");
+  put_line(out, "Upgrade: websocket");
+  put_line(out, "Connection: Upgrade");
+  put_line(out, "Sec-WebSocket-Key: {k}");
+  put_line(out, "Sec-WebSocket-Version: 13");
+  put_line(out, "User-Agent: chat");
+  put_line(out, "");
 }

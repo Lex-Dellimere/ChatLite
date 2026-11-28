@@ -7,11 +7,17 @@ export fn chat_env(name: string, buf: uint8*, cap: int64) -> int64 {
   match (env_get(name)) {
     case Some(v): {
       var n: int64 = (int64)v.length;
-      if (n > cap) { return -1; }
-      if (n > 0) { memcpy((rawptr)buf, (rawptr)v.chars, n); }
+      if (n > cap) {
+        return -1;
+      }
+      if (n > 0) {
+        memcpy((rawptr)buf, (rawptr)v.chars, n);
+      }
       return n;
     }
-    case None: { return -1; }
+    case None: {
+      return -1;
+    }
   }
   return -1;
 }

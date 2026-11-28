@@ -1,10 +1,12 @@
 // a client with no window, for tests: prints what it hears, says what it is told.
-// bot --home DIR [--invite TEXT --name NAME] [--say TEXT]... [--gap MS] [--create NAME] [--older] [--for MS]
+// bot --home DIR [--invite TEXT --name NAME] [--say TEXT]... [--gap MS]
+//     [--create NAME] [--older] [--for MS]
+
 // each --say is sent once connected, the next one --gap ms (default 1000) after the last.
 import "std/io";
 import "std/time";
 import "std/conv";
-import "chat/client/core";
+import "chatlite/client/core";
 
 var core: ChatCore;
 
@@ -21,15 +23,34 @@ fn main(argc: int32, argv: cstring*) -> int32 {
   var i: int32 = 1;
   while (i + 1 < argc || (i < argc && str_from_cstr(argv[i]) == "--older")) {
     var a: string = str_from_cstr(argv[i]);
-    if (a == "--older") { older = true; i = i + 1; continue; }
+    if (a == "--older") {
+      older = true;
+      i = i + 1;
+      continue;
+    }
     var v: string = str_from_cstr(argv[i + 1]);
-    if (a == "--home") { home = v; }
-    else if (a == "--invite") { invite = v; }
-    else if (a == "--name") { name = v; }
-    else if (a == "--say" && nsay < 64) { says[nsay] = v; nsay = nsay + 1; }
-    else if (a == "--create") { create = v; }
-    else if (a == "--for") { run_ms = str_to_i64_or(v, 5000); }
-    else if (a == "--gap") { gap = str_to_i64_or(v, 1000); }
+    if (a == "--home") {
+      home = v;
+    }
+    else if (a == "--invite") {
+      invite = v;
+    }
+    else if (a == "--name") {
+      name = v;
+    }
+    else if (a == "--say" && nsay < 64) {
+      says[nsay] = v;
+      nsay = nsay + 1;
+    }
+    else if (a == "--create") {
+      create = v;
+    }
+    else if (a == "--for") {
+      run_ms = str_to_i64_or(v, 5000);
+    }
+    else if (a == "--gap") {
+      gap = str_to_i64_or(v, 1000);
+    }
     i = i + 2;
   }
   chat_core_init(&core, home);
@@ -60,11 +81,19 @@ fn main(argc: int32, argv: cstring*) -> int32 {
       if (core.nonline != nonline) {
         nonline = core.nonline;
         print("online:");
-        for k: int64 in 0..core.nonline { print(" {chat_core_online(&core, k)}"); }
+        for k: int64 in 0..core.nonline {
+          print(" {chat_core_online(&core, k)}");
+        }
         println("");
       }
-      if (create.length > 0 && !made) { chat_core_create(&core, create); made = true; }
-      if (older && !asked && core.nchans > 0) { chat_core_older(&core, 0); asked = true; }
+      if (create.length > 0 && !made) {
+        chat_core_create(&core, create);
+        made = true;
+      }
+      if (older && !asked && core.nchans > 0) {
+        chat_core_older(&core, 0);
+        asked = true;
+      }
       while (said < nsay && now >= next_say) {
         chat_core_say(&core, 0, says[said]);
         println("said {says[said]}");

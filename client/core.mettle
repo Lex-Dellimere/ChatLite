@@ -8,12 +8,12 @@ import "std/dns";
 import "std/file";
 import "std/fs";
 import "std/time";
-import "chat/proto/noise";
-import "chat/proto/wire";
-import "chat/proto/conn";
-import "chat/client/link";
-import "chat/client/env_linux" if linux;
-import "chat/client/env_windows" if windows;
+import "chatlite/shared/noise";
+import "chatlite/shared/wire";
+import "chatlite/shared/conn";
+import "chatlite/client/link";
+import "chatlite/client/env_linux" if linux;
+import "chatlite/client/env_windows" if windows;
 
 export const CS_OFF: int32 = 0;
 export const CS_WAIT: int32 = 1;
@@ -103,29 +103,56 @@ export struct ChatCore {
 
 fn view(p: uint8*, n: int64) -> string {
   var s: string = "";
-  if (n > 0) { s.chars = (cstring)p; s.length = (uint64)n; }
+  if (n > 0) {
+    s.chars = (cstring)p;
+    s.length = (uint64)n;
+  }
   return s;
 }
 
-export fn chat_core_home(c: ChatCore*) -> string { return view(&c->home[0], c->homelen); }
-export fn chat_core_name(c: ChatCore*) -> string { return view(&c->name[0], c->nlen); }
-export fn chat_core_status(c: ChatCore*) -> string { return view(&c->status[0], c->slen); }
-export fn chat_chan_name(ch: ChatChan*) -> string { return view(&ch->name[0], ch->nlen); }
-export fn chat_msg_author(m: ChatMsg*) -> string { return view(m->author, m->alen); }
-export fn chat_msg_text(m: ChatMsg*) -> string { return view(m->text, m->tlen); }
-export fn chat_pend_text(p: ChatPend*) -> string { return view(p->text, p->tlen); }
-export fn chat_pend_chan(p: ChatPend*) -> string { return view(&p->chan[0], p->clen); }
-export fn chat_core_online(c: ChatCore*, i: int64) -> string { return view(&c->online[i * 24], c->onlen[i]); }
+export fn chat_core_home(c: ChatCore*) -> string {
+  return view(&c->home[0], c->homelen);
+}
+export fn chat_core_name(c: ChatCore*) -> string {
+  return view(&c->name[0], c->nlen);
+}
+export fn chat_core_status(c: ChatCore*) -> string {
+  return view(&c->status[0], c->slen);
+}
+export fn chat_chan_name(ch: ChatChan*) -> string {
+  return view(&ch->name[0], ch->nlen);
+}
+export fn chat_msg_author(m: ChatMsg*) -> string {
+  return view(m->author, m->alen);
+}
+export fn chat_msg_text(m: ChatMsg*) -> string {
+  return view(m->text, m->tlen);
+}
+export fn chat_pend_text(p: ChatPend*) -> string {
+  return view(p->text, p->tlen);
+}
+export fn chat_pend_chan(p: ChatPend*) -> string {
+  return view(&p->chan[0], p->clen);
+}
+export fn chat_core_online(c: ChatCore*, i: int64) -> string {
+  return view(&c->online[i * 24], c->onlen[i]);
+}
 
 export fn chat_core_notice(c: ChatCore*, now: int64) -> string {
-  if (c->notlen == 0 || now - c->notice_at > 8000) { return ""; }
+  if (c->notlen == 0 || now - c->notice_at > 8000) {
+    return "";
+  }
   return view(&c->notice[0], c->notlen);
 }
 
 fn set_text(dst: uint8*, len: int64*, cap: int64, s: string) {
   var n: int64 = (int64)s.length;
-  if (n > cap) { n = cap; }
-  if (n > 0) { memcpy((rawptr)dst, (rawptr)s.chars, n); }
+  if (n > cap) {
+    n = cap;
+  }
+  if (n > 0) {
+    memcpy((rawptr)dst, (rawptr)s.chars, n);
+  }
   *len = n;
 }
 
@@ -135,11 +162,17 @@ fn set_status(c: ChatCore*, s: string) {
 }
 
 fn grow(p: rawptr, n: int64, cap: int64*, size: int64) -> rawptr {
-  if (n < *cap) { return p; }
+  if (n < *cap) {
+    return p;
+  }
   var k: int64 = *cap * 2;
-  if (k < 16) { k = 16; }
+  if (k < 16) {
+    k = 16;
+  }
   var q: rawptr = realloc(p, k * size);
-  if (q == 0) { return p; }
+  if (q == 0) {
+    return p;
+  }
   *cap = k;
   return q;
 }
@@ -148,7 +181,9 @@ fn grow(p: rawptr, n: int64, cap: int64*, size: int64) -> rawptr {
 
 fn read_file(path: string, buf: uint8*, cap: int64) -> int64 {
   var fd: int64 = file_open(path, FILE_READ);
-  if (fd < 0) { return -1; }
+  if (fd < 0) {
+    return -1;
+  }
   var n: int64 = file_read_at(fd, buf, cap, 0);
   file_close(fd);
   return n;
@@ -157,25 +192,33 @@ fn read_file(path: string, buf: uint8*, cap: int64) -> int64 {
 fn write_file(path: string, buf: uint8*, n: int64) -> bool {
   var tmp: string = "{path}.new";
   var fd: int64 = file_open(tmp, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
-  if (fd < 0) { return false; }
+  if (fd < 0) {
+    return false;
+  }
   var w: int64 = file_write_at(fd, buf, n, 0);
   file_sync(fd);
   file_close(fd);
-  if (w != n) { return false; }
+  if (w != n) {
+    return false;
+  }
   file_remove(path);
   return file_rename(tmp, path) >= 0;
 }
 
 fn append(c: ChatCore*, s: string) {
   var n: int64 = (int64)s.length;
-  if (c->homelen + n > 1000) { return; }
+  if (c->homelen + n > 1000) {
+    return;
+  }
   memcpy((rawptr)&c->home[c->homelen], (rawptr)s.chars, n);
   c->homelen = c->homelen + n;
 }
 
 fn from_env(c: ChatCore*, name: string, tail: string) -> bool {
   var n: int64 = chat_env(name, &c->home[0], 960);
-  if (n <= 0) { return false; }
+  if (n <= 0) {
+    return false;
+  }
   c->homelen = n;
   append(c, tail);
   return true;
@@ -188,10 +231,18 @@ fn pick_home(c: ChatCore*, given: string) {
     set_text(&c->home[0], &c->homelen, 1000, given);
     return;
   }
-  if (from_env(c, "CHAT_HOME", "")) { return; }
-  if (from_env(c, "APPDATA", "/chat")) { return; }
-  if (from_env(c, "XDG_CONFIG_HOME", "/chat")) { return; }
-  if (from_env(c, "HOME", "/.config/chat")) { return; }
+  if (from_env(c, "CHAT_HOME", "")) {
+    return;
+  }
+  if (from_env(c, "APPDATA", "/chat")) {
+    return;
+  }
+  if (from_env(c, "XDG_CONFIG_HOME", "/chat")) {
+    return;
+  }
+  if (from_env(c, "HOME", "/.config/chat")) {
+    return;
+  }
   set_text(&c->home[0], &c->homelen, 100, "chat-home");
 }
 
@@ -205,7 +256,9 @@ fn save_settings(c: ChatCore*) -> bool {
     var key: string = view(&hex[0], 64);
     var code: string = chat_invite_code(&c->inv);
     var line: string = "invite={host}:{c->inv.port}/{key}/{code}\n";
-    if (c->inv.port == CHAT_PORT) { line = "invite={host}/{key}/{code}\n"; }
+    if (c->inv.port == CHAT_PORT) {
+      line = "invite={host}/{key}/{code}\n";
+    }
     chat_put_bytes(&b, line.chars, (int64)line.length);
   }
   var nm: string = "name={chat_core_name(c)}\n";
@@ -222,13 +275,19 @@ fn save_settings(c: ChatCore*) -> bool {
 fn load_settings(c: ChatCore*) {
   var buf: uint8[2048];
   var n: int64 = read_file("{chat_core_home(c)}/settings", &buf[0], 2047);
-  if (n <= 0) { return; }
+  if (n <= 0) {
+    return;
+  }
   var a: int64 = 0;
   while (a < n) {
     var z: int64 = a;
-    while (z < n && buf[z] != (uint8)10) { z = z + 1; }
+    while (z < n && buf[z] != (uint8)10) {
+      z = z + 1;
+    }
     var e: int64 = z;
-    while (e > a && (buf[e - 1] == (uint8)13 || buf[e - 1] == (uint8)32)) { e = e - 1; }
+    while (e > a && (buf[e - 1] == (uint8)13 || buf[e - 1] == (uint8)32)) {
+      e = e - 1;
+    }
     var line: string = view(&buf[a], e - a);
     if (line.length > 7 && view(&buf[a], 7) == "invite=") {
       c->has_inv = chat_invite_parse(view(&buf[a + 7], e - a - 7), &c->inv);
@@ -272,14 +331,18 @@ export fn chat_core_init(c: ChatCore*, home: string) {
 
 export fn chat_core_chan(c: ChatCore*, name: string) -> int64 {
   for i: int64 in 0..c->nchans {
-    if (chat_chan_name(&c->chans[i]) == name) { return i; }
+    if (chat_chan_name(&c->chans[i]) == name) {
+      return i;
+    }
   }
   return -1;
 }
 
 fn ensure_chan(c: ChatCore*, name: string) -> int64 {
   var i: int64 = chat_core_chan(c, name);
-  if (i >= 0) { return i; }
+  if (i >= 0) {
+    return i;
+  }
   c->chans = (ChatChan*)grow((rawptr)c->chans, c->nchans, &c->capchans, (int64)sizeof(ChatChan));
   var ch: ChatChan* = &c->chans[c->nchans];
   memset((rawptr)ch, 0, (int64)sizeof(ChatChan));
@@ -290,7 +353,9 @@ fn ensure_chan(c: ChatCore*, name: string) -> int64 {
 }
 
 fn free_msgs(ch: ChatChan*, upto: int64) {
-  for i: int64 in 0..upto { free((rawptr)ch->msgs[i]); }
+  for i: int64 in 0..upto {
+    free((rawptr)ch->msgs[i]);
+  }
   if (upto > 0 && upto <= ch->n) {
     memmove((rawptr)ch->msgs, (rawptr)&ch->msgs[upto], (ch->n - upto) * 8);
     ch->n = ch->n - upto;
@@ -301,10 +366,14 @@ fn clear_model(c: ChatCore*) {
   for i: int64 in 0..c->nchans {
     var ch: ChatChan* = &c->chans[i];
     free_msgs(ch, ch->n);
-    if (ch->msgs != 0) { free((rawptr)ch->msgs); }
+    if (ch->msgs != 0) {
+      free((rawptr)ch->msgs);
+    }
   }
   c->nchans = 0;
-  for i: int64 in 0..c->npend { free((rawptr)c->pend[i].text); }
+  for i: int64 in 0..c->npend {
+    free((rawptr)c->pend[i].text);
+  }
   c->npend = 0;
   c->nonline = 0;
   c->selected = 0;
@@ -312,18 +381,27 @@ fn clear_model(c: ChatCore*) {
 }
 
 // true if it was new
-fn insert_msg(c: ChatCore*, ch: ChatChan*, id: int64, time: int64, author: string, text: string) -> bool {
+fn insert_msg(c: ChatCore*, ch: ChatChan*, id: int64, time: int64, author: string,
+    text: string) -> bool {
   var lo: int64 = 0;
   var hi: int64 = ch->n;
   while (lo < hi) {
     var mid: int64 = (lo + hi) / 2;
-    if (ch->msgs[mid]->id < id) { lo = mid + 1; } else { hi = mid; }
+    if (ch->msgs[mid]->id < id) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
   }
-  if (lo < ch->n && ch->msgs[lo]->id == id) { return false; }
+  if (lo < ch->n && ch->msgs[lo]->id == id) {
+    return false;
+  }
   var al: int64 = (int64)author.length;
   var tl: int64 = (int64)text.length;
   var m: ChatMsg* = (ChatMsg*)malloc((int64)sizeof(ChatMsg) + al + tl);
-  if (m == 0) { return false; }
+  if (m == 0) {
+    return false;
+  }
   var tail: uint8* = (uint8*)m + (int64)sizeof(ChatMsg);
   m->id = id;
   m->time = time;
@@ -331,24 +409,34 @@ fn insert_msg(c: ChatCore*, ch: ChatChan*, id: int64, time: int64, author: strin
   m->alen = al;
   m->text = &tail[al];
   m->tlen = tl;
-  if (al > 0) { memcpy((rawptr)m->author, (rawptr)author.chars, al); }
-  if (tl > 0) { memcpy((rawptr)m->text, (rawptr)text.chars, tl); }
+  if (al > 0) {
+    memcpy((rawptr)m->author, (rawptr)author.chars, al);
+  }
+  if (tl > 0) {
+    memcpy((rawptr)m->text, (rawptr)text.chars, tl);
+  }
   ch->msgs = (ChatMsg**)grow((rawptr)ch->msgs, ch->n, &ch->cap, 8);
-  if (lo < ch->n) { memmove((rawptr)&ch->msgs[lo + 1], (rawptr)&ch->msgs[lo], (ch->n - lo) * 8); }
+  if (lo < ch->n) {
+    memmove((rawptr)&ch->msgs[lo + 1], (rawptr)&ch->msgs[lo], (ch->n - lo) * 8);
+  }
   ch->msgs[lo] = m;
   ch->n = ch->n + 1;
   if (ch->n > KEEP_MAX) {
     free_msgs(ch, ch->n - KEEP_MAX);
     ch->more = true;
   }
-  if (id > ch->seen) { ch->seen = id; }
+  if (id > ch->seen) {
+    ch->seen = id;
+  }
   return true;
 }
 
 fn set_online(c: ChatCore*, name: string, on: bool) {
   var at: int64 = -1;
   for i: int64 in 0..c->nonline {
-    if (chat_core_online(c, i) == name) { at = i; }
+    if (chat_core_online(c, i) == name) {
+      at = i;
+    }
   }
   if (on && at < 0 && c->nonline < ONLINE_MAX) {
     set_text(&c->online[c->nonline * 24], &c->onlen[c->nonline], 24, name);
@@ -378,12 +466,16 @@ fn fail(c: ChatCore*, why: string, now: int64) {
   chat_link_free(&c->link);
   chat_conn_close(&c->conn);
   c->nonline = 0;
-  for i: int64 in 0..c->nchans { c->chans[i].asking = false; }
+  for i: int64 in 0..c->nchans {
+    c->chans[i].asking = false;
+  }
   c->state = CS_WAIT;
   c->next_try = now + c->backoff;
   var secs: int64 = (c->backoff + 999) / 1000;
   c->backoff = c->backoff * 2;
-  if (c->backoff > BACKOFF_MAX) { c->backoff = BACKOFF_MAX; }
+  if (c->backoff > BACKOFF_MAX) {
+    c->backoff = BACKOFF_MAX;
+  }
   set_status(c, "{why}. Trying again in {secs} s");
 }
 
@@ -391,18 +483,32 @@ fn fail(c: ChatCore*, why: string, now: int64) {
 fn proxy_of(out: uint8*, port: int32*) -> int64 {
   var buf: uint8[512];
   var n: int64 = chat_env("HTTPS_PROXY", &buf[0], 500);
-  if (n <= 0) { n = chat_env("https_proxy", &buf[0], 500); }
-  if (n <= 0) { return 0; }
+  if (n <= 0) {
+    n = chat_env("https_proxy", &buf[0], 500);
+  }
+  if (n <= 0) {
+    return 0;
+  }
   var a: int64 = 0;
   var s: string = view(&buf[0], n);
-  if (n > 7 && view(&buf[0], 7) == "http://") { a = 7; }
-  if (n > 8 && view(&buf[0], 8) == "https://") { a = 8; }
+  if (n > 7 && view(&buf[0], 7) == "http://") {
+    a = 7;
+  }
+  if (n > 8 && view(&buf[0], 8) == "https://") {
+    a = 8;
+  }
   var z: int64 = a;
-  while (z < n && buf[z] != (uint8)47) { z = z + 1; }
+  while (z < n && buf[z] != (uint8)47) {
+    z = z + 1;
+  }
   var colon: int64 = -1;
   for i: int64 in a..z {
-    if (buf[i] == (uint8)58) { colon = i; }
-    if (buf[i] == (uint8)64) { return 0; }
+    if (buf[i] == (uint8)58) {
+      colon = i;
+    }
+    if (buf[i] == (uint8)64) {
+      return 0;
+    }
   }
   *port = 8080;
   var hend: int64 = z;
@@ -410,14 +516,20 @@ fn proxy_of(out: uint8*, port: int32*) -> int64 {
     var p: int64 = 0;
     for i: int64 in colon + 1..z {
       var d: int32 = (int32)buf[i] - 48;
-      if (d < 0 || d > 9) { return 0; }
+      if (d < 0 || d > 9) {
+        return 0;
+      }
       p = p * 10 + (int64)d;
     }
-    if (p <= 0 || p > 65535) { return 0; }
+    if (p <= 0 || p > 65535) {
+      return 0;
+    }
     *port = (int32)p;
     hend = colon;
   }
-  if (hend <= a) { return 0; }
+  if (hend <= a) {
+    return 0;
+  }
   memcpy((rawptr)out, (rawptr)&buf[a], hend - a);
   return hend - a;
 }
@@ -440,8 +552,12 @@ fn start(c: ChatCore*, now: int64) {
     set_status(c, "Connecting to {host}");
   }
   match (net_resolve(to, to_port, DNS_WANT_ANY, &addrs[0], 8, 3000)) {
-    case Ok(n): { count = n; }
-    case Err(e): { count = 0; }
+    case Ok(n): {
+      count = n;
+    }
+    case Err(e): {
+      count = 0;
+    }
   }
   if (count <= 0) {
     fail(c, "Cannot find {to}", now);
@@ -449,7 +565,10 @@ fn start(c: ChatCore*, now: int64) {
   }
   var pick: int32 = 0;
   for i: int32 in 0..count {
-    if (addrs[i].family == NET_IPV4) { pick = i; break; }
+    if (addrs[i].family == NET_IPV4) {
+      pick = i;
+      break;
+    }
   }
   var fd: int64 = sock_open(addrs[pick].family, NET_TCP);
   if (fd < 0) {
@@ -502,7 +621,8 @@ fn drop_pending(c: ChatCore*, token: int64) {
     if (c->pend[i].token == token) {
       free((rawptr)c->pend[i].text);
       if (i + 1 < c->npend) {
-        memmove((rawptr)&c->pend[i], (rawptr)&c->pend[i + 1], (c->npend - i - 1) * (int64)sizeof(ChatPend));
+        memmove((rawptr)&c->pend[i], (rawptr)&c->pend[i + 1],
+            (c->npend - i - 1) * (int64)sizeof(ChatPend));
       }
       c->npend = c->npend - 1;
       c->version = c->version + 1;
@@ -522,13 +642,17 @@ fn handle(c: ChatCore*, r: ChatRd*, now: int64) {
     var k: int64 = chat_get_u16(r);
     for i: int64 in 0..k {
       var ch: string = chat_get_str(r);
-      if (!r->bad) { ensure_chan(c, ch); }
+      if (!r->bad) {
+        ensure_chan(c, ch);
+      }
     }
     c->state = CS_READY;
     c->backoff = BACKOFF_MIN;
     c->last_ping = now;
     set_status(c, "Connected as {chat_core_name(c)}");
-    for i: int64 in 0..c->npend { send_pending(c, &c->pend[i]); }
+    for i: int64 in 0..c->npend {
+      send_pending(c, &c->pend[i]);
+    }
   } else if (kind == (int64)S_REFUSE) {
     var why: string = chat_get_str(r);
     set_status(c, why);
@@ -544,23 +668,33 @@ fn handle(c: ChatCore*, r: ChatRd*, now: int64) {
     var chan: string = chat_get_str(r);
     var author: string = chat_get_str(r);
     var text: string = chat_get_text(r);
-    if (r->bad) { return; }
+    if (r->bad) {
+      return;
+    }
     var ci: int64 = ensure_chan(c, chan);
     var ch: ChatChan* = &c->chans[ci];
     var fresh: bool = insert_msg(c, ch, id, time, author, text);
-    if (token != 0) { drop_pending(c, token); }
-    if (fresh && (flags & (int64)CHAT_MSG_OLD) == 0 && ci != c->selected) { ch->unread = ch->unread + 1; }
+    if (token != 0) {
+      drop_pending(c, token);
+    }
+    if (fresh && (flags & (int64)CHAT_MSG_OLD) == 0 && ci != c->selected) {
+      ch->unread = ch->unread + 1;
+    }
     c->version = c->version + 1;
   } else if (kind == (int64)S_SYNCED) {
     var chan: string = chat_get_str(r);
     var more: bool = chat_get_u8(r) != 0;
     var mode: int64 = chat_get_u8(r);
-    if (r->bad) { return; }
+    if (r->bad) {
+      return;
+    }
     var ch: ChatChan* = &c->chans[ensure_chan(c, chan)];
     if (mode == 1) {
       // a gap: what was held from before is no longer next to what came
       var k: int64 = 0;
-      while (k < ch->n && ch->msgs[k]->id <= ch->hello_seen) { k = k + 1; }
+      while (k < ch->n && ch->msgs[k]->id <= ch->hello_seen) {
+        k = k + 1;
+      }
       free_msgs(ch, k);
       ch->more = more;
     } else if (mode == 2) {
@@ -572,15 +706,21 @@ fn handle(c: ChatCore*, r: ChatRd*, now: int64) {
     c->version = c->version + 1;
   } else if (kind == (int64)S_CHANNEL) {
     var chan: string = chat_get_str(r);
-    if (!r->bad) { ensure_chan(c, chan); }
+    if (!r->bad) {
+      ensure_chan(c, chan);
+    }
   } else if (kind == (int64)S_PRESENCE) {
     var name: string = chat_get_str(r);
     var on: bool = chat_get_u8(r) != 0;
-    if (!r->bad) { set_online(c, name, on); }
+    if (!r->bad) {
+      set_online(c, name, on);
+    }
   } else if (kind == (int64)S_NOTICE) {
     var token: int64 = chat_get_u32(r);
     var text: string = chat_get_str(r);
-    if (token != 0) { drop_pending(c, token); }
+    if (token != 0) {
+      drop_pending(c, token);
+    }
     set_text(&c->notice[0], &c->notlen, 200, text);
     c->notice_at = now;
     c->version = c->version + 1;
@@ -592,15 +732,21 @@ fn poll_one(fd: int64, events: int32) -> int32 {
   p.fd = fd;
   p.events = events;
   p.revents = 0;
-  if (sock_poll(&p, 1, 0) <= 0) { return 0; }
+  if (sock_poll(&p, 1, 0) <= 0) {
+    return 0;
+  }
   return p.revents;
 }
 
 // moves the connection along; never blocks except to look up the host name
 export fn chat_core_tick(c: ChatCore*, now: int64) {
-  if (c->state == CS_OFF) { return; }
+  if (c->state == CS_OFF) {
+    return;
+  }
   if (c->state == CS_WAIT) {
-    if (now >= c->next_try) { start(c, now); }
+    if (now >= c->next_try) {
+      start(c, now);
+    }
     return;
   }
   var host: string = chat_invite_host(&c->inv);
@@ -608,21 +754,29 @@ export fn chat_core_tick(c: ChatCore*, now: int64) {
     var rev: int32 = poll_one(c->conn.fd, NET_POLL_OUT);
     if (rev != 0) {
       if (sock_take_error(c->conn.fd) < 0 || (rev & (NET_POLL_ERR | NET_POLL_HUP)) != 0) {
-        if (c->proxied) { fail(c, "The proxy refused the connection", now); } else { fail(c, "{host} refused the connection", now); }
+        if (c->proxied) {
+          fail(c, "The proxy refused the connection", now);
+        } else {
+          fail(c, "{host} refused the connection", now);
+        }
         return;
       }
       chat_link_start(&c->link, c->conn.fd, host, c->inv.port, c->proxied);
       c->state = CS_LINK;
       c->deadline = now + CONNECT_MS;
     } else {
-      if (now > c->deadline) { fail(c, "{host} does not answer", now); }
+      if (now > c->deadline) {
+        fail(c, "{host} does not answer", now);
+      }
       return;
     }
   }
   var rev: int32 = poll_one(c->conn.fd, NET_POLL_IN);
   // what came before the server closed is read first: a refusal comes that way
   var alive: bool = true;
-  if (rev != 0) { alive = chat_link_read(&c->link, &c->conn, now); }
+  if (rev != 0) {
+    alive = chat_link_read(&c->link, &c->conn, now);
+  }
   if (c->state == CS_LINK && chat_link_open(&c->link)) {
     // https is up: the chat's own handshake goes inside it
     chat_conn_hello(&c->conn);
@@ -635,10 +789,14 @@ export fn chat_core_tick(c: ChatCore*, now: int64) {
       send_hello(c);
       c->state = CS_HELLO;
     }
-    if (r.bad) { break; }
+    if (r.bad) {
+      break;
+    }
     handle(c, &r, now);
   }
-  if (c->state == CS_OFF) { return; }
+  if (c->state == CS_OFF) {
+    return;
+  }
   if (c->conn.state == CHAT_CONN_DEAD) {
     fail(c, "The server's key does not match the invite", now);
     return;
@@ -674,7 +832,8 @@ export fn chat_core_tick(c: ChatCore*, now: int64) {
 export fn chat_core_setup(c: ChatCore*, invite: string, name: string, now: int64) -> bool {
   var inv: ChatInvite;
   if (!chat_invite_parse(invite, &inv)) {
-    set_status(c, "That invite does not look right. It is host:port/key/code, as the server prints it.");
+    set_status(c,
+        "That invite does not look right. It is host:port/key/code, as the server prints it.");
     return false;
   }
   if (!chat_name_ok(name)) {
@@ -684,7 +843,9 @@ export fn chat_core_setup(c: ChatCore*, invite: string, name: string, now: int64
   var other: bool = !c->has_inv || !chat_same(&inv.key[0], &c->inv.key[0], 32);
   chat_link_free(&c->link);
   chat_conn_close(&c->conn);
-  if (other) { clear_model(c); }
+  if (other) {
+    clear_model(c);
+  }
   memcpy((rawptr)&c->inv, (rawptr)&inv, (int64)sizeof(ChatInvite));
   c->has_inv = true;
   set_text(&c->name[0], &c->nlen, CHAT_NAME_MAX, name);
@@ -702,23 +863,31 @@ export fn chat_core_setup(c: ChatCore*, invite: string, name: string, now: int64
 
 // the invite as it is saved, for the setup form
 export fn chat_core_invite_text(c: ChatCore*, buf: uint8*, cap: int64) -> int64 {
-  if (!c->has_inv || cap < 400) { return 0; }
+  if (!c->has_inv || cap < 400) {
+    return 0;
+  }
   var hex: uint8[64];
   chat_hex(&hex[0], &c->inv.key[0], 32);
   var host: string = chat_invite_host(&c->inv);
   var key: string = view(&hex[0], 64);
   var code: string = chat_invite_code(&c->inv);
   var s: string = "{host}:{c->inv.port}/{key}/{code}";
-  if (c->inv.port == CHAT_PORT) { s = "{host}/{key}/{code}"; }
+  if (c->inv.port == CHAT_PORT) {
+    s = "{host}/{key}/{code}";
+  }
   var n: int64 = (int64)s.length;
   memcpy((rawptr)buf, (rawptr)s.chars, n);
   return n;
 }
 
 export fn chat_core_say(c: ChatCore*, chan: int64, text: string) {
-  if (chan < 0 || chan >= c->nchans || text.length == 0) { return; }
+  if (chan < 0 || chan >= c->nchans || text.length == 0) {
+    return;
+  }
   var n: int64 = (int64)text.length;
-  if (n > CHAT_TEXT_MAX) { n = CHAT_TEXT_MAX; }
+  if (n > CHAT_TEXT_MAX) {
+    n = CHAT_TEXT_MAX;
+  }
   c->pend = (ChatPend*)grow((rawptr)c->pend, c->npend, &c->cappend, (int64)sizeof(ChatPend));
   var p: ChatPend* = &c->pend[c->npend];
   memset((rawptr)p, 0, (int64)sizeof(ChatPend));
@@ -737,7 +906,9 @@ export fn chat_core_say(c: ChatCore*, chan: int64, text: string) {
 }
 
 export fn chat_core_create(c: ChatCore*, name: string) {
-  if (c->state != CS_READY) { return; }
+  if (c->state != CS_READY) {
+    return;
+  }
   var b: ChatBuf;
   out_begin(&b, C_CREATE);
   chat_put_str(&b, name);
@@ -747,11 +918,17 @@ export fn chat_core_create(c: ChatCore*, name: string) {
 }
 
 export fn chat_core_older(c: ChatCore*, chan: int64) {
-  if (c->state != CS_READY || chan < 0 || chan >= c->nchans) { return; }
+  if (c->state != CS_READY || chan < 0 || chan >= c->nchans) {
+    return;
+  }
   var ch: ChatChan* = &c->chans[chan];
-  if (!ch->more || ch->asking) { return; }
+  if (!ch->more || ch->asking) {
+    return;
+  }
   var before: int64 = ch->seen + 1;
-  if (ch->n > 0) { before = ch->msgs[0]->id; }
+  if (ch->n > 0) {
+    before = ch->msgs[0]->id;
+  }
   var b: ChatBuf;
   out_begin(&b, C_HISTORY);
   chat_put_str(&b, chat_chan_name(ch));
@@ -771,7 +948,9 @@ export fn chat_core_set_dark(c: ChatCore*, on: bool) {
 }
 
 export fn chat_core_select(c: ChatCore*, chan: int64) {
-  if (chan < 0 || chan >= c->nchans) { return; }
+  if (chan < 0 || chan >= c->nchans) {
+    return;
+  }
   c->selected = chan;
   c->chans[chan].unread = 0;
   c->version = c->version + 1;

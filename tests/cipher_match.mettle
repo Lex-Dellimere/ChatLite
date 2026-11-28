@@ -2,14 +2,19 @@
 // rfc 8439. linux only: cryptex's fast paths need the linux calling convention.
 import "std/io";
 import "std/mem";
-import "chat/proto/noise";
+import "chatlite/shared/noise";
 import "cryptex/core/types";
 import "cryptex/cipher/aead";
 
 var fails: int32 = 0;
 
 fn check(name: string, ok: bool) {
-  if (ok) { println("ok   {name}"); } else { println("FAIL {name}"); fails = fails + 1; }
+  if (ok) {
+    println("ok   {name}");
+  } else {
+    println("FAIL {name}");
+    fails = fails + 1;
+  }
 }
 
 fn same_as_cryptex(len: int64) -> bool {
@@ -18,19 +23,34 @@ fn same_as_cryptex(len: int64) -> bool {
   var plain: uint8* = (uint8*)malloc(len + 1);
   var mine: uint8* = (uint8*)malloc(len + 16);
   var theirs: uint8* = (uint8*)malloc(len + 16);
-  for i: int64 in 0..32 { key.b[i] = (uint8)(i * 7 + 1); }
-  for i: int64 in 0..len { plain[i] = (uint8)(i * 13 + 5); }
+  for i: int64 in 0..32 {
+    key.b[i] = (uint8)(i * 7 + 1);
+  }
+  for i: int64 in 0..len {
+    plain[i] = (uint8)(i * 13 + 5);
+  }
   var ad: uint8[5];
-  for i: int64 in 0..5 { ad[i] = (uint8)(200 + i); }
+  for i: int64 in 0..5 {
+    ad[i] = (uint8)(200 + i);
+  }
   var counter: uint64 = (uint64)0x0102030405060708;
-  for i: int64 in 0..8 { nonce.b[4 + i] = (uint8)((counter >> (uint64)(i * 8)) & (uint64)255); }
+  for i: int64 in 0..8 {
+    nonce.b[4 + i] = (uint8)((counter >> (uint64)(i * 8)) & (uint64)255);
+  }
   chat_seal(mine, &key.b[0], counter, &ad[0], 5, plain, len);
   var tn: int64 = 0;
   var ok: bool = true;
-  if (cr_chacha20poly1305_encrypt(theirs, len + 16, &tn, plain, len, &ad[0], 5, &nonce, &key) != 0) { ok = false; }
-  if (tn != len + 16) { ok = false; }
+  if (cr_chacha20poly1305_encrypt(theirs, len + 16, &tn, plain, len, &ad[0], 5, &nonce,
+      &key) != 0) {
+    ok = false;
+  }
+  if (tn != len + 16) {
+    ok = false;
+  }
   for i: int64 in 0..len + 16 {
-    if (mine[i] != theirs[i]) { ok = false; }
+    if (mine[i] != theirs[i]) {
+      ok = false;
+    }
   }
   free((rawptr)plain);
   free((rawptr)mine);
@@ -45,6 +65,8 @@ fn main() -> int32 {
     check("matches cryptex, {l} bytes", same_as_cryptex(l));
   }
 
-  if (fails == 0) { println("all passed"); }
+  if (fails == 0) {
+    println("all passed");
+  }
   return fails;
 }
