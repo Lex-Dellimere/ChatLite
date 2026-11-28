@@ -25,13 +25,6 @@ usage() {
 
 # ---- server
 
-azure_public_ip() {
-  # the instance metadata service answers only inside an azure vm
-  curl -s --max-time 2 -H Metadata:true \
-    "http://169.254.169.254/metadata/instance/network/interface/0/ipv4/ipAddress/0/publicIpAddress?api-version=2021-02-01&format=text" \
-    2>/dev/null || true
-}
-
 install_server() {
   local port=443 host="" cert="" key=""
   while [ $# -gt 0 ]; do
@@ -104,7 +97,6 @@ EOF
   done
   [ -f /var/lib/chat/server.key ] || die "the server did not start: see journalctl -u chat"
 
-  [ -n "$host" ] || host="$(azure_public_ip)"
   [ -n "$host" ] || host="HOST"
   echo
   echo "the server runs, and starts again by itself at boot and after any stop."
@@ -115,7 +107,7 @@ EOF
   if [ "$host" = HOST ]; then
     echo "replace HOST with the address people use to reach this machine, or run again with --host."
   fi
-  echo "on azure, the vm's network security group must allow inbound TCP port $port (HTTPS is 443)."
+  echo "inbound TCP port $port must be open to this machine, in its firewall and its host's network rules."
   echo "check it from anywhere: curl -k https://$host:$port/ answers with a line about the chat server."
   echo "logs: journalctl -u chat -f"
 }
