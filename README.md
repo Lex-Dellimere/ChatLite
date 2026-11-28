@@ -25,23 +25,11 @@ That builds:
 - `build/chat.exe`, the client for Windows. Mettle compiles it to a Windows object and mingw's linker turns it into an exe.
 - the tests in `build/`.
 
-`./build.sh server`, `./build.sh client`, `./build.sh windows` and `./build.sh tests` build one part. `./build.sh dist` packs what is built into `build/dist/chat-linux-x86_64.tar.gz` (server, Linux client, `install.sh`) and `build/dist/chat-windows-x64.zip` (`chat.exe`, `install.ps1`), for people who install without building.
+`./build.sh server`, `./build.sh client`, `./build.sh windows` and `./build.sh tests` build one part. `./build.sh dist` puts what to hand out in `build/dist`: the two clients, `chat` and `chat.exe`, as they are, and `chat-server.tar.gz`, the server with its installer.
 
-## Installing the client
+## Running the client
 
-On Linux, from the unpacked tarball (in this folder the scripts are in `install/`):
-
-```bash
-./install.sh client --invite "HOST/KEY/CODE" --name ada
-```
-
-On Windows, from the unpacked zip, in PowerShell:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Invite "HOST/KEY/CODE" -Name ada
-```
-
-Both install for the current user only, with no administrator rights: `~/.local/bin/chat` and a menu entry on Linux, `%LOCALAPPDATA%\Programs\Chat\chat.exe` and a Start menu entry on Windows (`-Desktop` adds a desktop shortcut). `-Invite` and `-Name` are optional; without them the window asks on its first start. `./install.sh remove-client` and `.\install.ps1 -Remove` take the client away and leave the key and settings. Windows may warn about the exe the first time, because it is not signed.
+The client is one file with nothing to install: `chat` on Linux, `chat.exe` on Windows. Start it, and paste the invite and a name into the form it shows the first time. It keeps its key and settings in `~/.config/chat` on Linux and in `%APPDATA%\chat` on Windows. Windows may warn the first time, because the exe is not signed.
 
 ## Trying it on one machine
 
@@ -60,12 +48,12 @@ These steps assume an Ubuntu or Debian VM on x86-64 (not an Arm size such as B2p
 
 1. Allow HTTPS in. The VM's network security group needs an inbound rule for TCP port 443. A VM made with "HTTPS (443)" ticked under inbound ports has it already; otherwise add it under Networking.
 
-2. Copy the package to the VM and unpack it:
+2. Copy the server to the VM and unpack it:
 
    ```bash
-   scp build/dist/chat-linux-x86_64.tar.gz azureuser@VM_IP:
+   scp build/dist/chat-server.tar.gz azureuser@VM_IP:
    ssh azureuser@VM_IP
-   tar xzf chat-linux-x86_64.tar.gz && cd chat-linux-x86_64
+   tar xzf chat-server.tar.gz && cd chat-server
    ```
 
 3. Install and start the server:

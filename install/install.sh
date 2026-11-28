@@ -1,12 +1,10 @@
 #!/usr/bin/env bash
-# installs the chat server or the chat client on linux.
+# installs the chat server on linux as a systemd service.
 #
 #   sudo ./install.sh server [--port N] [--host ADDRESS] [--cert FILE --key FILE]
-#   ./install.sh client [--invite TEXT --name NAME]
 #   sudo ./install.sh remove-server [--purge]
-#   ./install.sh remove-client
 #
-# the binaries are looked for next to this script, then in ../build.
+# the server binary is looked for next to this script, then in ../build.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,7 +19,7 @@ find_binary() {
 }
 
 usage() {
-  sed -n '2,9p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,7p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
   exit 2
 }
 
@@ -135,66 +133,11 @@ remove_server() {
   fi
 }
 
-# ---- client
-
-install_client() {
-  local invite="" name=""
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      --invite) invite="${2:?--invite needs the invite}"; shift ;;
-      --name) name="${2:?--name needs a name}"; shift ;;
-      *) usage ;;
-    esac
-    shift
-  done
-  [ "$(id -u)" -ne 0 ] || die "install the client as yourself, without sudo"
-  [ "$(uname -m)" = x86_64 ] || die "the client is built for x86-64, and this machine is $(uname -m)"
-  local bin bindir appdir conf
-  bin="$(find_binary chat)"
-  bindir="$HOME/.local/bin"
-  appdir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-  conf="${XDG_CONFIG_HOME:-$HOME/.config}/chat"
-
-  mkdir -p "$bindir" "$appdir"
-  install -m 755 "$bin" "$bindir/chat"
-  cat > "$appdir/chat.desktop" <<EOF
-[Desktop Entry]
-Type=Application
-Name=Chat
-Comment=Talk with your team
-Exec=$bindir/chat
-Terminal=false
-Categories=Network;Chat;
-EOF
-  echo "installed $bindir/chat and a menu entry"
-
-  if [ -n "$invite" ] || [ -n "$name" ]; then
-    if [ -z "$invite" ] || [ -z "$name" ]; then die "give --invite and --name together"; fi
-    mkdir -p "$conf"
-    chmod 700 "$conf"
-    local theme=""
-    if [ -f "$conf/settings" ] && grep -q '^theme=dark$' "$conf/settings"; then theme="theme=dark"; fi
-    { echo "invite=$invite"; echo "name=$name"; [ -z "$theme" ] || echo "$theme"; } > "$conf/settings"
-    echo "the client will join with that invite as $name"
-  fi
-  case ":$PATH:" in
-    *":$bindir:"*) ;;
-    *) echo "$bindir is not on your PATH: start it from the menu, or as $bindir/chat" ;;
-  esac
-}
-
-remove_client() {
-  rm -f "$HOME/.local/bin/chat" "${XDG_DATA_HOME:-$HOME/.local/share}/applications/chat.desktop"
-  echo "removed the client. your key and settings stay in ${XDG_CONFIG_HOME:-$HOME/.config}/chat"
-}
-
 [ $# -ge 1 ] || usage
 what="$1"
 shift
 case "$what" in
   server) install_server "$@" ;;
-  client) install_client "$@" ;;
   remove-server) remove_server "$@" ;;
-  remove-client) remove_client ;;
   *) usage ;;
 esac

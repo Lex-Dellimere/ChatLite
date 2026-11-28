@@ -32,15 +32,15 @@ windows() {
   echo "Built executable 'build/chat.exe'"
 }
 
-# packages for people who install without building: a linux tarball and a windows zip
+# what to hand out: the two clients as they are, and the server with its installer for the vm
 dist() {
   rm -rf build/dist
-  mkdir -p build/dist/chat-linux-x86_64 build/dist/chat-windows-x64
-  cp build/server build/chat install/install.sh README.md build/dist/chat-linux-x86_64/
-  cp build/chat.exe install/install.ps1 README.md build/dist/chat-windows-x64/
-  tar -C build/dist -czf build/dist/chat-linux-x86_64.tar.gz chat-linux-x86_64
-  (cd build/dist && zip -qr chat-windows-x64.zip chat-windows-x64)
-  echo "Packed build/dist/chat-linux-x86_64.tar.gz and build/dist/chat-windows-x64.zip"
+  mkdir -p build/dist/chat-server
+  cp build/chat build/chat.exe build/dist/
+  cp build/server install/install.sh build/dist/chat-server/
+  tar -C build/dist -czf build/dist/chat-server.tar.gz chat-server
+  rm -rf build/dist/chat-server
+  echo "Wrote build/dist/chat, build/dist/chat.exe and build/dist/chat-server.tar.gz"
 }
 
 [ $# -eq 0 ] && set -- server client windows tests
