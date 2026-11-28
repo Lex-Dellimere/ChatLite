@@ -4,11 +4,11 @@ A chat server and a desktop client for a small team, written in Mettle.
 
 The server runs on one Linux machine and keeps everything that was said. Everything goes over HTTPS on port 443, so the chat works on networks that let only web traffic out, and through an HTTPS proxy. The client is a MythicUI window for Linux and Windows. People talk in channels that anyone can open. The left strip lists the channels, a count of unread lines on each, and who is connected now. A message written while the server is away waits in grey and goes out when the connection comes back. The client finds the server again by itself after a restart or a dropped network, and asks for what it missed.
 
-![The client](docs/client.png)
+![The client](docs/client-dark.png)
 
-![The client with the dark theme](docs/client-dark.png)
+![The client with the light theme](docs/client.png)
 
-The window has a light and a dark theme. The button at the bottom of the left strip switches between them, and the choice is kept with the client's settings.
+The window opens in the dark theme. The button at the bottom of the left strip switches to the light one and back, and the choice is kept with the client's settings.
 
 ## Building
 

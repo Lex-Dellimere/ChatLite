@@ -210,8 +210,8 @@ fn save_settings(c: ChatCore*) -> bool {
   }
   var nm: string = "name={chat_core_name(c)}\n";
   chat_put_bytes(&b, nm.chars, (int64)nm.length);
-  if (c->dark) {
-    var th: string = "theme=dark\n";
+  if (!c->dark) {
+    var th: string = "theme=light\n";
     chat_put_bytes(&b, th.chars, (int64)th.length);
   }
   var ok: bool = write_file("{chat_core_home(c)}/settings", b.p, b.n);
@@ -234,6 +234,8 @@ fn load_settings(c: ChatCore*) {
       c->has_inv = chat_invite_parse(view(&buf[a + 7], e - a - 7), &c->inv);
     } else if (line.length > 5 && view(&buf[a], 5) == "name=") {
       set_text(&c->name[0], &c->nlen, CHAT_NAME_MAX, view(&buf[a + 5], e - a - 5));
+    } else if (line == "theme=light") {
+      c->dark = false;
     } else if (line == "theme=dark") {
       c->dark = true;
     }
@@ -248,6 +250,7 @@ export fn chat_core_init(c: ChatCore*, home: string) {
   c->selected = 0;
   c->next_token = 1;
   c->backoff = BACKOFF_MIN;
+  c->dark = true;
   pick_home(c, home);
   fs_mkdir_all(chat_core_home(c), 448);
   var kp: string = "{chat_core_home(c)}/key";
