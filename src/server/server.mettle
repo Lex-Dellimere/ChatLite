@@ -1,0 +1,756 @@
+// the chat server: one thread, one poll loop, every client on a non-blocking socket.
+//
+// everything that must outlive a restart goes to one append-only file,
+// data/chat.log: users, channels and messages as records that each carry a
+// length and a checksum. at start the file is read back into memory; a
+// record cut short by a crash is dropped and the file is cut back to the
+// last whole one.
+
+import "std/io";
+import "std/mem";
+import "std/socket";
+import "std/file";
+import "std/fs";
+import "std/time";
+import "std/conv";
+import "chat/proto/noise";
+import "chat/proto/wire";
+import "chat/proto/conn";
+
+const MAX_CLIENTS: int64 = 256;
+const MAX_CHANNELS: int64 = 200;
+const SHAKE_MS: int64 = 10000;
+const IDLE_MS: int64 = 90000;
+// a client may send this many messages at once, and gets one more back every 500 ms
+const BURST: int64 = 20;
+const REFILL_MS: int64 = 500;
+
+const REC_USER: int64 = 1;
+const REC_CHANNEL: int64 = 2;
+const REC_MSG: int64 = 3;
+
+struct User {
+  key: uint8[32];
+  name: uint8[24];
+  nlen: int64;
+  online: int32;
+}
+
+struct Msg {
+  id: int64;
+  time: int64;
+  chan: int64;
+  author: uint8*;
+  alen: int64;
+  text: uint8*;
+  tlen: int64;
+}
+
+struct Chan {
+  name: uint8[32];
+  nlen: int64;
+  msgs: Msg**;
+  n: int64;
+  cap: int64;
+}
+
+struct Client {
+  conn: ChatConn;
+  user: int64;
+  born: int64;
+  tokens: int64;
+  refill: int64;
+  dead: bool;
+}
+
+var users: User* = (User*)0;
+var nusers: int64 = 0;
+var capusers: int64 = 0;
+var chans: Chan* = (Chan*)0;
+var nchans: int64 = 0;
+var capchans: int64 = 0;
+var clients: Client** = (Client**)0;
+var nclients: int64 = 0;
+var next_id: int64 = 1;
+var nmsgs: int64 = 0;
+var logfd: int64 = -1;
+var logend: int64 = 0;
+var server_sk: uint8[32];
+var server_pk: uint8[32];
+var join_code: uint8[64];
+var join_len: int64 = 0;
+var out: ChatBuf;
+var sync_max: int64 = 200;
+
+fn view(p: uint8*, n: int64) -> string {
+  var s: string = "";
+  if (n > 0) { s.chars = (cstring)p; s.length = (uint64)n; }
+  return s;
+}
+
+fn user_name(u: int64) -> string { return view(&users[u].name[0], users[u].nlen); }
+fn chan_name(c: int64) -> string { return view(&chans[c].name[0], chans[c].nlen); }
+
+fn grow(p: rawptr, n: int64, cap: int64*, size: int64) -> rawptr {
+  if (n < *cap) { return p; }
+  var c: int64 = *cap * 2;
+  if (c < 16) { c = 16; }
+  var q: rawptr = realloc(p, c * size);
+  if (q == 0) {
+    println("out of memory");
+    return p;
+  }
+  *cap = c;
+  return q;
+}
+
+fn lower(c: int32) -> int32 {
+  if (c >= 65 && c <= 90) { return c + 32; }
+  return c;
+}
+
+fn same_name(a: string, b: string) -> bool {
+  if (a.length != b.length) { return false; }
+  for i: int64 in 0..(int64)a.length {
+    if (lower((int32)(uint8)a.chars[i]) != lower((int32)(uint8)b.chars[i])) { return false; }
+  }
+  return true;
+}
+
+fn find_user_key(key: uint8*) -> int64 {
+  for i: int64 in 0..nusers {
+    if (chat_same(&users[i].key[0], key, 32)) { return i; }
+  }
+  return -1;
+}
+
+fn find_user_name(name: string) -> int64 {
+  for i: int64 in 0..nusers {
+    if (same_name(user_name(i), name)) { return i; }
+  }
+  return -1;
+}
+
+fn find_chan(name: string) -> int64 {
+  for i: int64 in 0..nchans {
+    if (chan_name(i) == name) { return i; }
+  }
+  return -1;
+}
+
+fn add_user(key: uint8*, name: string) -> int64 {
+  users = (User*)grow((rawptr)users, nusers, &capusers, (int64)sizeof(User));
+  var u: User* = &users[nusers];
+  memset((rawptr)u, 0, (int64)sizeof(User));
+  memcpy((rawptr)&u->key[0], (rawptr)key, 32);
+  var n: int64 = (int64)name.length;
+  if (n > CHAT_NAME_MAX) { n = CHAT_NAME_MAX; }
+  memcpy((rawptr)&u->name[0], (rawptr)name.chars, n);
+  u->nlen = n;
+  nusers = nusers + 1;
+  return nusers - 1;
+}
+
+fn add_chan(name: string) -> int64 {
+  chans = (Chan*)grow((rawptr)chans, nchans, &capchans, (int64)sizeof(Chan));
+  var c: Chan* = &chans[nchans];
+  memset((rawptr)c, 0, (int64)sizeof(Chan));
+  var n: int64 = (int64)name.length;
+  if (n > CHAT_CHANNEL_MAX) { n = CHAT_CHANNEL_MAX; }
+  memcpy((rawptr)&c->name[0], (rawptr)name.chars, n);
+  c->nlen = n;
+  nchans = nchans + 1;
+  return nchans - 1;
+}
+
+// the message keeps its own copy of author and text, in the same block
+fn add_msg(id: int64, time: int64, chan: int64, author: string, text: string) -> Msg* {
+  var al: int64 = (int64)author.length;
+  var tl: int64 = (int64)text.length;
+  var m: Msg* = (Msg*)malloc((int64)sizeof(Msg) + al + tl);
+  if (m == 0) { return m; }
+  var tail: uint8* = (uint8*)m + (int64)sizeof(Msg);
+  m->id = id;
+  m->time = time;
+  m->chan = chan;
+  m->author = tail;
+  m->alen = al;
+  m->text = &tail[al];
+  m->tlen = tl;
+  if (al > 0) { memcpy((rawptr)m->author, (rawptr)author.chars, al); }
+  if (tl > 0) { memcpy((rawptr)m->text, (rawptr)text.chars, tl); }
+  var c: Chan* = &chans[chan];
+  c->msgs = (Msg**)grow((rawptr)c->msgs, c->n, &c->cap, 8);
+  c->msgs[c->n] = m;
+  c->n = c->n + 1;
+  if (id >= next_id) { next_id = id + 1; }
+  nmsgs = nmsgs + 1;
+  return m;
+}
+
+// index of the first message in channel c whose id is above id
+fn first_after(c: Chan*, id: int64) -> int64 {
+  var lo: int64 = 0;
+  var hi: int64 = c->n;
+  while (lo < hi) {
+    var mid: int64 = (lo + hi) / 2;
+    if (c->msgs[mid]->id <= id) { lo = mid + 1; } else { hi = mid; }
+  }
+  return lo;
+}
+
+// ---- the log file
+
+fn fnv(p: uint8*, n: int64) -> int64 {
+  var h: uint32 = (uint32)2166136261;
+  for i: int64 in 0..n {
+    h = h ^ (uint32)p[i];
+    h = h * (uint32)16777619;
+  }
+  return (int64)h;
+}
+
+fn le32(p: uint8*) -> int64 {
+  return (int64)p[0] | ((int64)p[1] << 8) | ((int64)p[2] << 16) | ((int64)p[3] << 24);
+}
+
+fn log_apply(body: uint8*, n: int64) {
+  var r: ChatRd = chat_rd(body, n);
+  var kind: int64 = chat_get_u8(&r);
+  if (kind == REC_USER) {
+    var key: uint8[32];
+    chat_get_raw(&r, &key[0], 32);
+    var name: string = chat_get_str(&r);
+    if (!r.bad && find_user_key(&key[0]) < 0) { add_user(&key[0], name); }
+  } else if (kind == REC_CHANNEL) {
+    var name: string = chat_get_str(&r);
+    if (!r.bad && find_chan(name) < 0) { add_chan(name); }
+  } else if (kind == REC_MSG) {
+    var id: int64 = chat_get_u64(&r);
+    var time: int64 = chat_get_u64(&r);
+    var chan: string = chat_get_str(&r);
+    var author: string = chat_get_str(&r);
+    var text: string = chat_get_text(&r);
+    if (r.bad) { return; }
+    var c: int64 = find_chan(chan);
+    if (c < 0) { c = add_chan(chan); }
+    add_msg(id, time, c, author, text);
+  }
+}
+
+fn log_open(path: string) -> bool {
+  logfd = file_open(path, FILE_READ | FILE_WRITE | FILE_CREATE);
+  if (logfd < 0) {
+    println("cannot open {path}: error {-logfd}");
+    return false;
+  }
+  var size: int64 = file_size(logfd);
+  if (size < 0) { size = 0; }
+  var buf: uint8* = (uint8*)malloc(size + 8);
+  var got: int64 = 0;
+  while (got < size) {
+    var r: int64 = file_read_at(logfd, &buf[got], size - got, got);
+    if (r <= 0) { break; }
+    got = got + r;
+  }
+  var at: int64 = 0;
+  while (at + 9 <= got) {
+    var len: int64 = le32(&buf[at]);
+    if (len < 1 || at + 8 + len > got) { break; }
+    if (le32(&buf[at + 4 + len]) != fnv(&buf[at + 4], len)) { break; }
+    log_apply(&buf[at + 4], len);
+    at = at + 8 + len;
+  }
+  free((rawptr)buf);
+  if (at != size) {
+    println("chat.log: a record at byte {at} was cut short, dropping the last {size - at} bytes");
+    file_truncate(logfd, at);
+  }
+  logend = at;
+  return true;
+}
+
+fn log_write(body: ChatBuf*) {
+  var rec: ChatBuf;
+  chat_put_u32(&rec, body->n);
+  chat_put_bytes(&rec, body->p, body->n);
+  chat_put_u32(&rec, fnv(body->p, body->n));
+  var done: int64 = 0;
+  while (done < rec.n) {
+    var w: int64 = file_write_at(logfd, &rec.p[done], rec.n - done, logend + done);
+    if (w <= 0) {
+      println("cannot write chat.log: error {-w}");
+      file_truncate(logfd, logend);
+      chat_buf_free(&rec);
+      return;
+    }
+    done = done + w;
+  }
+  logend = logend + rec.n;
+  file_sync_data(logfd);
+  chat_buf_free(&rec);
+}
+
+// ---- keys and the join code
+
+fn read_small(path: string, buf: uint8*, cap: int64) -> int64 {
+  var fd: int64 = file_open(path, FILE_READ);
+  if (fd < 0) { return -1; }
+  var n: int64 = file_read_at(fd, buf, cap, 0);
+  file_close(fd);
+  return n;
+}
+
+fn write_small(path: string, buf: uint8*, n: int64) -> bool {
+  var tmp: string = "{path}.new";
+  var fd: int64 = file_open(tmp, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+  if (fd < 0) { return false; }
+  var w: int64 = file_write_at(fd, buf, n, 0);
+  file_sync(fd);
+  file_close(fd);
+  if (w != n) { return false; }
+  return file_rename(tmp, path) >= 0;
+}
+
+fn load_keys(dir: string, new_code: bool) -> bool {
+  var kp: string = "{dir}/server.key";
+  if (read_small(kp, &server_sk[0], 32) != 32) {
+    chat_keypair(&server_sk[0], &server_pk[0]);
+    if (!write_small(kp, &server_sk[0], 32)) {
+      println("cannot write {kp}");
+      return false;
+    }
+    println("made a new server key in {kp}");
+  }
+  chat_public_of(&server_pk[0], &server_sk[0]);
+  var cp: string = "{dir}/join.code";
+  var n: int64 = -1;
+  if (!new_code) { n = read_small(cp, &join_code[0], 64); }
+  while (n > 0 && (join_code[n - 1] == (uint8)10 || join_code[n - 1] == (uint8)13 || join_code[n - 1] == (uint8)32)) { n = n - 1; }
+  if (n <= 0) {
+    var raw: uint8[8];
+    chat_random(&raw[0], 8);
+    chat_hex(&join_code[0], &raw[0], 8);
+    n = 16;
+    join_code[16] = (uint8)10;
+    if (!write_small(cp, &join_code[0], 17)) {
+      println("cannot write {cp}");
+      return false;
+    }
+    println("made a new join code in {cp}");
+  }
+  join_len = n;
+  return true;
+}
+
+fn print_invite(host: string, port: int32) {
+  var hex: uint8[64];
+  chat_hex(&hex[0], &server_pk[0], 32);
+  var code: string = view(&join_code[0], join_len);
+  var key: string = view(&hex[0], 64);
+  println("{host}:{port}/{key}/{code}");
+}
+
+// ---- talking to clients
+
+fn begin(kind: int32) {
+  out.n = 0;
+  chat_put_u8(&out, (int64)kind);
+}
+
+fn send_to(cl: Client*) {
+  chat_conn_send(&cl->conn, &out);
+}
+
+fn ready(cl: Client*) -> bool {
+  return !cl->dead && cl->user >= 0 && cl->conn.state == CHAT_CONN_OPEN;
+}
+
+fn send_all(skip: Client*) {
+  for i: int64 in 0..nclients {
+    var cl: Client* = clients[i];
+    if (cl != skip && ready(cl)) { send_to(cl); }
+  }
+}
+
+fn refuse(cl: Client*, reason: string) {
+  begin(S_REFUSE);
+  chat_put_str(&out, reason);
+  send_to(cl);
+  chat_conn_flush(&cl->conn);
+  cl->dead = true;
+}
+
+fn notice(cl: Client*, token: int64, text: string) {
+  begin(S_NOTICE);
+  chat_put_u32(&out, token);
+  chat_put_str(&out, text);
+  send_to(cl);
+}
+
+fn put_msg(m: Msg*, token: int64, flags: int32) {
+  begin(S_MSG);
+  chat_put_u64(&out, m->id);
+  chat_put_u64(&out, m->time);
+  chat_put_u32(&out, token);
+  chat_put_u8(&out, (int64)flags);
+  chat_put_str(&out, chan_name(m->chan));
+  chat_put_str(&out, view(m->author, m->alen));
+  chat_put_text(&out, view(m->text, m->tlen));
+}
+
+fn synced(cl: Client*, c: int64, more: bool, mode: int64) {
+  begin(S_SYNCED);
+  chat_put_str(&out, chan_name(c));
+  if (more) { chat_put_u8(&out, 1); } else { chat_put_u8(&out, 0); }
+  chat_put_u8(&out, mode);
+  send_to(cl);
+}
+
+fn presence(u: int64, online: bool, only: Client*) {
+  begin(S_PRESENCE);
+  chat_put_str(&out, user_name(u));
+  if (online) { chat_put_u8(&out, 1); } else { chat_put_u8(&out, 0); }
+  if (only != 0) { send_to(only); } else { send_all((Client*)0); }
+}
+
+fn on_hello(cl: Client*, r: ChatRd*, now: int64) {
+  var ver: int64 = chat_get_u8(r);
+  var name: string = chat_get_str(r);
+  var code: string = chat_get_str(r);
+  var last: int64 = chat_get_u64(r);
+  if (r->bad || cl->user >= 0) { cl->dead = true; return; }
+  if (ver != (int64)CHAT_VERSION) {
+    refuse(cl, "This app and the server speak different versions. Update the app.");
+    return;
+  }
+  var u: int64 = find_user_key(&cl->conn.peer[0]);
+  if (u < 0) {
+    if (code != view(&join_code[0], join_len)) {
+      refuse(cl, "The join code in this invite is not the server's. Ask for a new invite.");
+      return;
+    }
+    if (!chat_name_ok(name)) {
+      refuse(cl, "A name is 1 to 20 letters, digits, dots, dashes or underscores.");
+      return;
+    }
+    if (find_user_name(name) >= 0) {
+      refuse(cl, "Someone on this server already has the name {name}.");
+      return;
+    }
+    u = add_user(&cl->conn.peer[0], name);
+    var rec: ChatBuf;
+    chat_put_u8(&rec, REC_USER);
+    chat_put_bytes(&rec, &cl->conn.peer[0], 32);
+    chat_put_str(&rec, name);
+    log_write(&rec);
+    chat_buf_free(&rec);
+    println("new user {name}");
+  }
+  cl->user = u;
+  begin(S_WELCOME);
+  chat_put_str(&out, user_name(u));
+  chat_put_u16(&out, nchans);
+  for c: int64 in 0..nchans { chat_put_str(&out, chan_name(c)); }
+  send_to(cl);
+  for i: int64 in 0..nusers {
+    if (users[i].online > 0 && i != u) { presence(i, true, cl); }
+  }
+  users[u].online = users[u].online + 1;
+  if (users[u].online == 1) { presence(u, true, (Client*)0); } else { presence(u, true, cl); }
+  if (last < 0) { last = 0; }
+  for c: int64 in 0..nchans {
+    var ch: Chan* = &chans[c];
+    var k: int64 = first_after(ch, last);
+    var mode: int64 = 0;
+    if (last == 0 || ch->n - k > sync_max) { mode = 1; }
+    if (ch->n - k > sync_max) { k = ch->n - sync_max; }
+    for i: int64 in k..ch->n {
+      put_msg(ch->msgs[i], 0, CHAT_MSG_OLD);
+      send_to(cl);
+    }
+    synced(cl, c, k > 0, mode);
+  }
+  println("{user_name(u)} connected");
+}
+
+fn clean_text(text: string, buf: uint8*) -> int64 {
+  var n: int64 = (int64)text.length;
+  var a: int64 = 0;
+  var z: int64 = n;
+  while (a < z && (int32)(uint8)text.chars[a] <= 32) { a = a + 1; }
+  while (z > a && (int32)(uint8)text.chars[z - 1] <= 32) { z = z - 1; }
+  for i: int64 in a..z {
+    var c: uint8 = text.chars[i];
+    if (c < (uint8)32 || c == (uint8)127) { c = (uint8)32; }
+    buf[i - a] = c;
+  }
+  return z - a;
+}
+
+fn on_send(cl: Client*, r: ChatRd*, now: int64) {
+  var token: int64 = chat_get_u32(r);
+  var chan: string = chat_get_str(r);
+  var text: string = chat_get_text(r);
+  if (r->bad) { cl->dead = true; return; }
+  var c: int64 = find_chan(chan);
+  if (c < 0) {
+    notice(cl, token, "There is no channel #{chan}.");
+    return;
+  }
+  var gain: int64 = (now - cl->refill) / REFILL_MS;
+  if (gain > 0) {
+    cl->tokens = cl->tokens + gain;
+    if (cl->tokens > BURST) { cl->tokens = BURST; }
+    cl->refill = cl->refill + gain * REFILL_MS;
+  }
+  if (cl->tokens <= 0) {
+    notice(cl, token, "Too many messages at once. Wait a moment and send again.");
+    return;
+  }
+  var buf: uint8[4000];
+  var n: int64 = clean_text(text, &buf[0]);
+  if (n == 0) {
+    notice(cl, token, "");
+    return;
+  }
+  cl->tokens = cl->tokens - 1;
+  var clean: string = view(&buf[0], n);
+  var m: Msg* = add_msg(next_id, time_unix_ms(), c, user_name(cl->user), clean);
+  if (m == 0) { return; }
+  var rec: ChatBuf;
+  chat_put_u8(&rec, REC_MSG);
+  chat_put_u64(&rec, m->id);
+  chat_put_u64(&rec, m->time);
+  chat_put_str(&rec, chan);
+  chat_put_str(&rec, user_name(cl->user));
+  chat_put_text(&rec, clean);
+  log_write(&rec);
+  chat_buf_free(&rec);
+  put_msg(m, 0, 0);
+  send_all(cl);
+  put_msg(m, token, 0);
+  send_to(cl);
+}
+
+fn on_create(cl: Client*, r: ChatRd*) {
+  var name: string = chat_get_str(r);
+  if (r->bad) { cl->dead = true; return; }
+  if (!chat_channel_ok(name)) {
+    notice(cl, 0, "A channel name is 1 to 24 lower-case letters, digits, dashes or underscores.");
+    return;
+  }
+  if (find_chan(name) >= 0) {
+    notice(cl, 0, "#{name} is already there.");
+    return;
+  }
+  if (nchans >= MAX_CHANNELS) {
+    notice(cl, 0, "The server holds {MAX_CHANNELS} channels at most.");
+    return;
+  }
+  add_chan(name);
+  var rec: ChatBuf;
+  chat_put_u8(&rec, REC_CHANNEL);
+  chat_put_str(&rec, name);
+  log_write(&rec);
+  chat_buf_free(&rec);
+  begin(S_CHANNEL);
+  chat_put_str(&out, name);
+  send_all((Client*)0);
+  println("{user_name(cl->user)} made #{name}");
+}
+
+fn on_history(cl: Client*, r: ChatRd*) {
+  var chan: string = chat_get_str(r);
+  var before: int64 = chat_get_u64(r);
+  var count: int64 = chat_get_u16(r);
+  if (r->bad) { cl->dead = true; return; }
+  var c: int64 = find_chan(chan);
+  if (c < 0) { return; }
+  if (count > (int64)CHAT_HISTORY_MAX) { count = (int64)CHAT_HISTORY_MAX; }
+  var ch: Chan* = &chans[c];
+  var k: int64 = first_after(ch, before - 1);
+  var start: int64 = k - count;
+  if (start < 0) { start = 0; }
+  for i: int64 in start..k {
+    put_msg(ch->msgs[i], 0, CHAT_MSG_OLD);
+    send_to(cl);
+  }
+  synced(cl, c, start > 0, 2);
+}
+
+fn on_message(cl: Client*, r: ChatRd*, now: int64) {
+  var kind: int64 = chat_get_u8(r);
+  if (cl->user < 0 && kind != (int64)C_HELLO) { cl->dead = true; return; }
+  if (kind == (int64)C_HELLO) { on_hello(cl, r, now); }
+  else if (kind == (int64)C_SEND) { on_send(cl, r, now); }
+  else if (kind == (int64)C_CREATE) { on_create(cl, r); }
+  else if (kind == (int64)C_HISTORY) { on_history(cl, r); }
+  else if (kind == (int64)C_PING) { begin(S_PONG); send_to(cl); }
+  else { cl->dead = true; }
+}
+
+fn drop_client(i: int64) {
+  var cl: Client* = clients[i];
+  if (cl->user >= 0) {
+    var u: int64 = cl->user;
+    users[u].online = users[u].online - 1;
+    if (users[u].online <= 0) {
+      users[u].online = 0;
+      presence(u, false, (Client*)0);
+    }
+    println("{user_name(u)} left");
+  }
+  chat_conn_close(&cl->conn);
+  free((rawptr)cl);
+  clients[i] = clients[nclients - 1];
+  nclients = nclients - 1;
+}
+
+fn accept_all(lfd: int64, now: int64) {
+  while (true) {
+    var peer: NetAddr;
+    var fd: int64 = sock_accept_nonblocking(lfd, &peer);
+    if (fd < 0) { return; }
+    if (nclients >= MAX_CLIENTS) {
+      sock_close(fd);
+      continue;
+    }
+    sock_set_option(fd, NET_OPT_NODELAY, 1);
+    sock_set_option(fd, NET_OPT_KEEPALIVE, 1);
+    var cl: Client* = (Client*)malloc((int64)sizeof(Client));
+    memset((rawptr)cl, 0, (int64)sizeof(Client));
+    chat_conn_start(&cl->conn, fd, false, &server_sk[0], &server_pk[0]);
+    cl->conn.last_in = now;
+    cl->user = -1;
+    cl->born = now;
+    cl->tokens = BURST;
+    cl->refill = now;
+    clients[nclients] = cl;
+    nclients = nclients + 1;
+  }
+}
+
+fn usage() {
+  println("usage: server [--port N] [--data DIR] [--sync N] [--invite HOST] [--new-code]");
+  println("  --port N       listen on port N (default {CHAT_PORT})");
+  println("  --data DIR     keep the key, the join code and the log in DIR (default ./data)");
+  println("  --sync N       send the newest N messages of each channel to a client that connects (default 200)");
+  println("  --invite HOST  print the invite for clients that reach this server as HOST, then stop");
+  println("  --new-code     make a new join code; old invites stop working for new people");
+}
+
+fn main(argc: int32, argv: cstring*) -> int32 {
+  var port: int32 = CHAT_PORT;
+  var dir: string = "data";
+  var invite: string = "";
+  var want_invite: bool = false;
+  var new_code: bool = false;
+  var i: int32 = 1;
+  while (i < argc) {
+    var a: string = str_from_cstr(argv[i]);
+    if (a == "--port" && i + 1 < argc) {
+      i = i + 1;
+      port = (int32)str_to_i64_or(str_from_cstr(argv[i]), 0);
+    } else if (a == "--data" && i + 1 < argc) {
+      i = i + 1;
+      dir = str_from_cstr(argv[i]);
+    } else if (a == "--invite" && i + 1 < argc) {
+      i = i + 1;
+      invite = str_from_cstr(argv[i]);
+      want_invite = true;
+    } else if (a == "--sync" && i + 1 < argc) {
+      i = i + 1;
+      sync_max = str_to_i64_or(str_from_cstr(argv[i]), 200);
+      if (sync_max < 1) { sync_max = 1; }
+    } else if (a == "--new-code") {
+      new_code = true;
+    } else {
+      usage();
+      return 2;
+    }
+    i = i + 1;
+  }
+  if (port <= 0 || port > 65535) {
+    usage();
+    return 2;
+  }
+  fs_mkdir_all(dir, 448);
+  if (!fs_is_dir(dir)) {
+    println("cannot make the data folder {dir}");
+    return 1;
+  }
+  if (!load_keys(dir, new_code)) { return 1; }
+  if (want_invite) {
+    print_invite(invite, port);
+    return 0;
+  }
+  if (new_code) {
+    print_invite("HOST", port);
+    return 0;
+  }
+  if (!log_open("{dir}/chat.log")) { return 1; }
+  if (nchans == 0) {
+    add_chan("general");
+    var rec: ChatBuf;
+    chat_put_u8(&rec, REC_CHANNEL);
+    chat_put_str(&rec, "general");
+    log_write(&rec);
+    chat_buf_free(&rec);
+  }
+  var addr: NetAddr = net_addr_any(NET_IPV4, port);
+  var lfd: int64 = -1;
+  match (tcp_listen(&addr, 128)) {
+    case Ok(fd): { lfd = fd; }
+    case Err(e): {
+      println("cannot listen on port {port}: {net_error_text(e.code)}");
+      return 1;
+    }
+  }
+  sock_set_nonblocking(lfd, true);
+  clients = (Client**)malloc(MAX_CLIENTS * 8);
+  var fds: NetPollFd* = (NetPollFd*)malloc((MAX_CLIENTS + 1) * (int64)sizeof(NetPollFd));
+  println("listening on port {port}: {nusers} users, {nchans} channels, {nmsgs} messages");
+  print_invite("HOST", port);
+  while (true) {
+    var nf: int64 = nclients;
+    fds[0].fd = lfd;
+    fds[0].events = NET_POLL_IN;
+    fds[0].revents = 0;
+    for k: int64 in 0..nf {
+      var cl: Client* = clients[k];
+      fds[k + 1].fd = cl->conn.fd;
+      fds[k + 1].events = NET_POLL_IN;
+      if (cl->conn.outb.n > 0) { fds[k + 1].events = NET_POLL_IN | NET_POLL_OUT; }
+      fds[k + 1].revents = 0;
+    }
+    var pr: int64 = sock_poll(fds, (int32)(nf + 1), 1000);
+    var now: int64 = time_mono_ms();
+    if (pr > 0) {
+      for k: int64 in 0..nf {
+        var cl: Client* = clients[k];
+        var rev: int32 = fds[k + 1].revents;
+        if ((rev & (NET_POLL_IN | NET_POLL_HUP | NET_POLL_ERR)) != 0) {
+          if (!chat_conn_read(&cl->conn, now)) { cl->dead = true; }
+          while (!cl->dead) {
+            var r: ChatRd = chat_conn_next(&cl->conn);
+            if (r.bad) { break; }
+            on_message(cl, &r, now);
+          }
+          if (cl->conn.state == CHAT_CONN_DEAD) { cl->dead = true; }
+        }
+      }
+      if ((fds[0].revents & NET_POLL_IN) != 0) { accept_all(lfd, now); }
+    }
+    var k: int64 = nclients - 1;
+    while (k >= 0) {
+      var cl: Client* = clients[k];
+      if (!cl->dead && cl->conn.outb.n > 0 && !chat_conn_flush(&cl->conn)) { cl->dead = true; }
+      if (cl->conn.state == CHAT_CONN_SHAKE && now - cl->born > SHAKE_MS) { cl->dead = true; }
+      if (now - cl->conn.last_in > IDLE_MS) { cl->dead = true; }
+      if (cl->dead) { drop_client(k); }
+      k = k - 1;
+    }
+  }
+  return 0;
+}

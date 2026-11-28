@@ -1,0 +1,150 @@
+// one connection over a non-blocking socket: framing, the handshake, sealed messages.
+
+import "std/mem";
+import "std/socket";
+import "chat/proto/noise";
+import "chat/proto/wire";
+
+export const CHAT_CONN_SHAKE: int32 = 1;
+export const CHAT_CONN_OPEN: int32 = 2;
+export const CHAT_CONN_DEAD: int32 = 3;
+
+// how much unsent output a peer may build up before it is dropped
+export const CHAT_OUT_MAX: int64 = 8 * 1024 * 1024;
+
+export struct ChatConn {
+  fd: int64;
+  state: int32;
+  initiator: bool;
+  inb: ChatBuf;
+  inat: int64;
+  outb: ChatBuf;
+  tx: ChatCipher;
+  rx: ChatCipher;
+  noise: ChatNoise;
+  peer: uint8[32];
+  last_in: int64;
+  plain: uint8*;
+}
+
+export fn chat_conn_start(c: ChatConn*, fd: int64, initiator: bool, s_sk: uint8*, server_pk: uint8*) {
+  var b: uint8* = (uint8*)c;
+  for i: int64 in 0..(int64)sizeof(ChatConn) { b[i] = (uint8)0; }
+  c->fd = fd;
+  c->state = CHAT_CONN_SHAKE;
+  c->initiator = initiator;
+  c->plain = (uint8*)malloc(CHAT_FRAME_MAX + 16);
+  chat_noise_init(&c->noise, s_sk, server_pk);
+}
+
+export fn chat_conn_close(c: ChatConn*) {
+  if (c->fd >= 0 && c->state != 0) { sock_close(c->fd); }
+  chat_buf_free(&c->inb);
+  chat_buf_free(&c->outb);
+  if (c->plain != 0) { free((rawptr)c->plain); }
+  chat_wipe((uint8*)&c->tx, (int64)sizeof(ChatCipher));
+  chat_wipe((uint8*)&c->rx, (int64)sizeof(ChatCipher));
+  chat_wipe((uint8*)&c->noise, (int64)sizeof(ChatNoise));
+  c->plain = (uint8*)0;
+  c->fd = -1;
+  c->state = 0;
+}
+
+fn frame(c: ChatConn*, body: uint8*, n: int64) {
+  chat_put_u16(&c->outb, n);
+  chat_put_bytes(&c->outb, body, n);
+}
+
+// the client's first message; sent once the socket is connected
+export fn chat_conn_hello(c: ChatConn*) {
+  var m: uint8[128];
+  var n: int64 = chat_noise_write1(&c->noise, &m[0]);
+  frame(c, &m[0], n);
+}
+
+// seals one message and queues it
+export fn chat_conn_send(c: ChatConn*, msg: ChatBuf*) {
+  if (c->state != CHAT_CONN_OPEN) { return; }
+  if (msg->n + CHAT_TAG > CHAT_FRAME_MAX) { return; }
+  if (!chat_buf_reserve(&c->outb, msg->n + CHAT_TAG + 2)) { return; }
+  chat_put_u16(&c->outb, msg->n + CHAT_TAG);
+  chat_cipher_seal(&c->tx, &c->outb.p[c->outb.n], msg->p, msg->n);
+  c->outb.n = c->outb.n + msg->n + CHAT_TAG;
+}
+
+// writes what the socket takes; false when the peer is gone or too far behind
+export fn chat_conn_flush(c: ChatConn*) -> bool {
+  while (c->outb.n > 0) {
+    var k: int64 = c->outb.n;
+    if (k > 65536) { k = 65536; }
+    var w: int64 = sock_send(c->fd, c->outb.p, k);
+    if (w == -NET_EAGAIN || w == -NET_EINTR) { break; }
+    if (w <= 0) { return false; }
+    chat_buf_drop(&c->outb, w);
+  }
+  return c->outb.n <= CHAT_OUT_MAX;
+}
+
+// reads what the socket has; false when the peer closed or failed
+export fn chat_conn_read(c: ChatConn*, now: int64) -> bool {
+  if (c->inat > 0) {
+    chat_buf_drop(&c->inb, c->inat);
+    c->inat = 0;
+  }
+  var got: bool = false;
+  var guard: int32 = 0;
+  while (guard < 64) {
+    guard = guard + 1;
+    if (!chat_buf_reserve(&c->inb, 16384)) { return false; }
+    var r: int64 = sock_recv(c->fd, &c->inb.p[c->inb.n], 16384);
+    if (r == -NET_EAGAIN || r == -NET_EINTR) { break; }
+    if (r <= 0) { return false; }
+    c->inb.n = c->inb.n + r;
+    got = true;
+    if (r < 16384) { break; }
+  }
+  if (got) { c->last_in = now; }
+  return true;
+}
+
+// the next message, opened, as a reader over c->plain; .bad when there is none.
+// sets c->state to dead on a frame that does not open.
+export fn chat_conn_next(c: ChatConn*) -> ChatRd {
+  var none: ChatRd = chat_rd((uint8*)0, 0);
+  none.bad = true;
+  while (c->state == CHAT_CONN_SHAKE || c->state == CHAT_CONN_OPEN) {
+    var left: int64 = c->inb.n - c->inat;
+    if (left < 2) { return none; }
+    var at: uint8* = &c->inb.p[c->inat];
+    var n: int64 = (int64)at[0] | ((int64)at[1] << 8);
+    if (left < 2 + n) { return none; }
+    var body: uint8* = &at[2];
+    if (c->state == CHAT_CONN_SHAKE) {
+      var ok: bool = false;
+      if (c->initiator) {
+        ok = chat_noise_read2(&c->noise, body, n);
+      } else {
+        ok = chat_noise_read1(&c->noise, body, n);
+        if (ok) {
+          var m: uint8[64];
+          var k: int64 = chat_noise_write2(&c->noise, &m[0]);
+          frame(c, &m[0], k);
+        }
+      }
+      c->inat = c->inat + 2 + n;
+      if (!ok) { c->state = CHAT_CONN_DEAD; return none; }
+      memcpy((rawptr)&c->peer[0], (rawptr)&c->noise.rs[0], 32);
+      chat_noise_split(&c->noise, c->initiator, &c->tx, &c->rx);
+      c->state = CHAT_CONN_OPEN;
+      continue;
+    }
+    if (n < CHAT_TAG + 1 || !chat_cipher_open(&c->rx, c->plain, body, n)) {
+      c->state = CHAT_CONN_DEAD;
+      return none;
+    }
+    var r: ChatRd = chat_rd(c->plain, n - CHAT_TAG);
+    c->inat = c->inat + 2 + n;
+    return r;
+  }
+  return none;
+}

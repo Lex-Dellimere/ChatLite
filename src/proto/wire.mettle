@@ -1,0 +1,287 @@
+// what goes over the wire after the handshake, and the byte buffers both programs use.
+//
+// a frame is a two-byte little-endian length and that many bytes. the two
+// handshake frames are sent as they are; every later frame is sealed with
+// the sender's key and opens to one message: a type byte, then its fields.
+// numbers are little-endian, a short string is a length byte and its bytes,
+// a long string a two-byte length and its bytes.
+
+import "std/mem";
+
+export const CHAT_VERSION: int32 = 1;
+export const CHAT_PORT: int32 = 7070;
+export const CHAT_FRAME_MAX: int64 = 65535;
+export const CHAT_NAME_MAX: int64 = 20;
+export const CHAT_CHANNEL_MAX: int64 = 24;
+export const CHAT_TEXT_MAX: int64 = 4000;
+export const CHAT_HISTORY_MAX: int32 = 200;
+
+// client to server
+export const C_HELLO: int32 = 1;     // u8 version, str name, str join code, u64 last id seen
+export const C_SEND: int32 = 2;      // u32 token, str channel, text
+export const C_CREATE: int32 = 3;    // str channel
+export const C_HISTORY: int32 = 4;   // str channel, u64 before id, u16 count
+export const C_PING: int32 = 5;
+
+// server to client
+export const S_WELCOME: int32 = 10;  // str your name, u16 count, str channel for each
+export const S_REFUSE: int32 = 11;   // str reason; the server closes after it
+export const S_MSG: int32 = 12;      // u64 id, u64 unix ms, u32 token, u8 flags, str channel, str author, text
+export const S_SYNCED: int32 = 13;   // str channel, u8 older exist, u8 drop what you hold
+export const S_CHANNEL: int32 = 14;  // str channel
+export const S_PRESENCE: int32 = 15; // str name, u8 online
+export const S_PONG: int32 = 16;
+export const S_NOTICE: int32 = 17;   // u32 token of a message not taken (0 if none), str text
+
+export const CHAT_MSG_OLD: int32 = 1;
+
+export struct ChatBuf {
+  p: uint8*;
+  n: int64;
+  cap: int64;
+}
+
+export struct ChatRd {
+  p: uint8*;
+  n: int64;
+  at: int64;
+  bad: bool;
+}
+
+export fn chat_buf_reserve(b: ChatBuf*, more: int64) -> bool {
+  var need: int64 = b->n + more;
+  if (need <= b->cap) { return true; }
+  var c: int64 = b->cap * 2;
+  if (c < 256) { c = 256; }
+  while (c < need) { c = c * 2; }
+  var p: uint8* = (uint8*)malloc(c);
+  if (p == 0) { return false; }
+  if (b->p != 0) {
+    if (b->n > 0) { memcpy((rawptr)p, (rawptr)b->p, b->n); }
+    free((rawptr)b->p);
+  }
+  b->p = p;
+  b->cap = c;
+  return true;
+}
+
+export fn chat_buf_free(b: ChatBuf*) {
+  if (b->p != 0) { free((rawptr)b->p); }
+  b->p = (uint8*)0;
+  b->n = 0;
+  b->cap = 0;
+}
+
+export fn chat_buf_drop(b: ChatBuf*, k: int64) {
+  if (k >= b->n) { b->n = 0; return; }
+  memmove((rawptr)b->p, (rawptr)&b->p[k], b->n - k);
+  b->n = b->n - k;
+}
+
+export fn chat_put_bytes(b: ChatBuf*, p: uint8*, k: int64) {
+  if (k <= 0) { return; }
+  if (!chat_buf_reserve(b, k)) { return; }
+  memcpy((rawptr)&b->p[b->n], (rawptr)p, k);
+  b->n = b->n + k;
+}
+
+export fn chat_put_u8(b: ChatBuf*, v: int64) {
+  if (!chat_buf_reserve(b, 1)) { return; }
+  b->p[b->n] = (uint8)(v & 255);
+  b->n = b->n + 1;
+}
+
+fn put_le(b: ChatBuf*, v: uint64, k: int64) {
+  if (!chat_buf_reserve(b, k)) { return; }
+  for i: int64 in 0..k { b->p[b->n + i] = (uint8)((v >> (uint64)(i * 8)) & (uint64)255); }
+  b->n = b->n + k;
+}
+
+export fn chat_put_u16(b: ChatBuf*, v: int64) { put_le(b, (uint64)v, 2); }
+export fn chat_put_u32(b: ChatBuf*, v: int64) { put_le(b, (uint64)v, 4); }
+export fn chat_put_u64(b: ChatBuf*, v: int64) { put_le(b, (uint64)v, 8); }
+
+// a string longer than its length field allows is cut
+export fn chat_put_str(b: ChatBuf*, s: string) {
+  var k: int64 = (int64)s.length;
+  if (k > 255) { k = 255; }
+  chat_put_u8(b, k);
+  chat_put_bytes(b, s.chars, k);
+}
+
+export fn chat_put_text(b: ChatBuf*, s: string) {
+  var k: int64 = (int64)s.length;
+  if (k > CHAT_TEXT_MAX) { k = CHAT_TEXT_MAX; }
+  chat_put_u16(b, k);
+  chat_put_bytes(b, s.chars, k);
+}
+
+export fn chat_rd(p: uint8*, n: int64) -> ChatRd {
+  var r: ChatRd;
+  r.p = p;
+  r.n = n;
+  r.at = 0;
+  r.bad = false;
+  return r;
+}
+
+fn get_le(r: ChatRd*, k: int64) -> uint64 {
+  if (r->at + k > r->n) { r->bad = true; return (uint64)0; }
+  var v: uint64 = (uint64)0;
+  for i: int64 in 0..k { v = v | ((uint64)r->p[r->at + i] << (uint64)(i * 8)); }
+  r->at = r->at + k;
+  return v;
+}
+
+export fn chat_get_u8(r: ChatRd*) -> int64 { return (int64)get_le(r, 1); }
+export fn chat_get_u16(r: ChatRd*) -> int64 { return (int64)get_le(r, 2); }
+export fn chat_get_u32(r: ChatRd*) -> int64 { return (int64)get_le(r, 4); }
+export fn chat_get_u64(r: ChatRd*) -> int64 { return (int64)get_le(r, 8); }
+
+fn get_view(r: ChatRd*, k: int64) -> string {
+  var s: string = "";
+  if (r->bad || r->at + k > r->n) { r->bad = true; return s; }
+  if (k > 0) {
+    s.chars = (cstring)&r->p[r->at];
+    s.length = (uint64)k;
+  }
+  r->at = r->at + k;
+  return s;
+}
+
+// views into the reader's bytes, valid while they are
+export fn chat_get_str(r: ChatRd*) -> string { return get_view(r, chat_get_u8(r)); }
+export fn chat_get_text(r: ChatRd*) -> string { return get_view(r, chat_get_u16(r)); }
+
+export fn chat_get_raw(r: ChatRd*, out: uint8*, k: int64) {
+  if (r->at + k > r->n) { r->bad = true; return; }
+  memcpy((rawptr)out, (rawptr)&r->p[r->at], k);
+  r->at = r->at + k;
+}
+
+// letters, digits, dot, dash and underscore
+export fn chat_name_ok(s: string) -> bool {
+  var n: int64 = (int64)s.length;
+  if (n < 1 || n > CHAT_NAME_MAX) { return false; }
+  for i: int64 in 0..n {
+    var c: int32 = (int32)(uint8)s.chars[i];
+    var good: bool = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46 || c == 45 || c == 95;
+    if (!good) { return false; }
+  }
+  return true;
+}
+
+// lower-case letters, digits, dash and underscore
+export fn chat_channel_ok(s: string) -> bool {
+  var n: int64 = (int64)s.length;
+  if (n < 1 || n > CHAT_CHANNEL_MAX) { return false; }
+  for i: int64 in 0..n {
+    var c: int32 = (int32)(uint8)s.chars[i];
+    var good: bool = (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || c == 45 || c == 95;
+    if (!good) { return false; }
+  }
+  return true;
+}
+
+export fn chat_hex(out: uint8*, p: uint8*, n: int64) {
+  for i: int64 in 0..n {
+    var hi: int32 = (int32)(p[i] >> (uint8)4);
+    var lo: int32 = (int32)(p[i] & (uint8)15);
+    out[i * 2] = (uint8)(hi + 48);
+    if (hi >= 10) { out[i * 2] = (uint8)(hi + 87); }
+    out[i * 2 + 1] = (uint8)(lo + 48);
+    if (lo >= 10) { out[i * 2 + 1] = (uint8)(lo + 87); }
+  }
+}
+
+fn hexval(c: int32) -> int32 {
+  if (c >= 48 && c <= 57) { return c - 48; }
+  if (c >= 97 && c <= 102) { return c - 87; }
+  if (c >= 65 && c <= 70) { return c - 55; }
+  return -1;
+}
+
+// reads exactly n bytes of hex; false if s is not that
+export fn chat_unhex(out: uint8*, s: string, n: int64) -> bool {
+  if ((int64)s.length != n * 2) { return false; }
+  for i: int64 in 0..n {
+    var hi: int32 = hexval((int32)(uint8)s.chars[i * 2]);
+    var lo: int32 = hexval((int32)(uint8)s.chars[i * 2 + 1]);
+    if (hi < 0 || lo < 0) { return false; }
+    out[i] = (uint8)(hi * 16 + lo);
+  }
+  return true;
+}
+
+// an invite is host:port/server key in hex/join code
+export struct ChatInvite {
+  host: uint8[256];
+  hlen: int64;
+  port: int32;
+  key: uint8[32];
+  code: uint8[64];
+  clen: int64;
+}
+
+export fn chat_invite_host(v: ChatInvite*) -> string {
+  var s: string = "";
+  if (v->hlen > 0) { s.chars = (cstring)&v->host[0]; s.length = (uint64)v->hlen; }
+  return s;
+}
+
+export fn chat_invite_code(v: ChatInvite*) -> string {
+  var s: string = "";
+  if (v->clen > 0) { s.chars = (cstring)&v->code[0]; s.length = (uint64)v->clen; }
+  return s;
+}
+
+fn is_space(c: int32) -> bool { return c == 32 || c == 9 || c == 10 || c == 13; }
+
+export fn chat_invite_parse(text: string, v: ChatInvite*) -> bool {
+  var a: int64 = 0;
+  var z: int64 = (int64)text.length;
+  while (a < z && is_space((int32)(uint8)text.chars[a])) { a = a + 1; }
+  while (z > a && is_space((int32)(uint8)text.chars[z - 1])) { z = z - 1; }
+  var s1: int64 = -1;
+  var s2: int64 = -1;
+  for i: int64 in a..z {
+    if (text.chars[i] == (uint8)47) {
+      if (s1 < 0) { s1 = i; } else if (s2 < 0) { s2 = i; } else { return false; }
+    }
+  }
+  if (s1 < 0 || s2 < 0) { return false; }
+  var key: string;
+  key.chars = &text.chars[s1 + 1];
+  key.length = (uint64)(s2 - s1 - 1);
+  if (!chat_unhex(&v->key[0], key, 32)) { return false; }
+  var cl: int64 = z - s2 - 1;
+  if (cl < 1 || cl > 64) { return false; }
+  memcpy((rawptr)&v->code[0], (rawptr)&text.chars[s2 + 1], cl);
+  v->clen = cl;
+  // host part: the port follows the last colon
+  var colon: int64 = -1;
+  for i: int64 in a..s1 {
+    if (text.chars[i] == (uint8)58) { colon = i; }
+  }
+  var hend: int64 = s1;
+  v->port = CHAT_PORT;
+  if (colon >= 0) {
+    var port: int64 = 0;
+    if (colon + 1 >= s1) { return false; }
+    for i: int64 in colon + 1..s1 {
+      var c: int32 = (int32)(uint8)text.chars[i];
+      if (c < 48 || c > 57) { return false; }
+      port = port * 10 + (int64)(c - 48);
+      if (port > 65535) { return false; }
+    }
+    if (port == 0) { return false; }
+    v->port = (int32)port;
+    hend = colon;
+  }
+  var hl: int64 = hend - a;
+  if (hl < 1 || hl > 255) { return false; }
+  memcpy((rawptr)&v->host[0], (rawptr)&text.chars[a], hl);
+  v->host[hl] = (uint8)0;
+  v->hlen = hl;
+  return true;
+}

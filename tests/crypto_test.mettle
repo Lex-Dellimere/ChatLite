@@ -1,0 +1,92 @@
+// a fixed answer for the cipher (the one cipher_match.mettle checks against
+// cryptex), tampering, and a full handshake. runs on linux and windows.
+import "std/io";
+import "std/mem";
+import "chat/proto/noise";
+
+var fails: int32 = 0;
+
+fn check(name: string, ok: bool) {
+  if (ok) { println("ok   {name}"); } else { println("FAIL {name}"); fails = fails + 1; }
+}
+
+fn hexdigit(v: int32) -> uint8 {
+  if (v < 10) { return (uint8)(48 + v); }
+  return (uint8)(87 + v);
+}
+
+fn main() -> int32 {
+  // a fixed answer, the same on every system
+  var key: uint8[32];
+  for i: int64 in 0..32 { key[i] = (uint8)i; }
+  var msg: string = "hello team";
+  var out: uint8[64];
+  chat_seal(&out[0], &key[0], (uint64)3, (uint8*)0, 0, msg.chars, (int64)msg.length);
+  var hex: uint8[128];
+  for i: int64 in 0..26 {
+    hex[i * 2] = hexdigit((int32)(out[i] >> (uint8)4));
+    hex[i * 2 + 1] = hexdigit((int32)(out[i] & (uint8)15));
+  }
+  var got: string;
+  got.chars = &hex[0];
+  got.length = (uint64)52;
+  println("fixed {got}");
+  check("fixed answer", got == "3f161816404cfcd2ff4aec549b9b15fb185ffb23b3aff5172138");
+
+  var back: uint8[64];
+  check("opens", chat_open(&back[0], &key[0], (uint64)3, (uint8*)0, 0, &out[0], 26));
+  out[4] = out[4] ^ (uint8)1;
+  check("refuses a changed byte", !chat_open(&back[0], &key[0], (uint64)3, (uint8*)0, 0, &out[0], 26));
+  out[4] = out[4] ^ (uint8)1;
+  check("refuses the wrong counter", !chat_open(&back[0], &key[0], (uint64)4, (uint8*)0, 0, &out[0], 26));
+
+  // handshake
+  var ssk: uint8[32];
+  var spk: uint8[32];
+  var csk: uint8[32];
+  var cpk: uint8[32];
+  chat_keypair(&ssk[0], &spk[0]);
+  chat_keypair(&csk[0], &cpk[0]);
+  var c: ChatNoise;
+  var s: ChatNoise;
+  chat_noise_init(&c, &csk[0], &spk[0]);
+  chat_noise_init(&s, &ssk[0], &spk[0]);
+  var m1: uint8[128];
+  var m2: uint8[128];
+  var n1: int64 = chat_noise_write1(&c, &m1[0]);
+  check("message one length", n1 == CHAT_MSG1);
+  check("server reads message one", chat_noise_read1(&s, &m1[0], n1));
+  check("server learns the client key", chat_same(&s.rs[0], &cpk[0], 32));
+  var n2: int64 = chat_noise_write2(&s, &m2[0]);
+  check("message two length", n2 == CHAT_MSG2);
+  check("client reads message two", chat_noise_read2(&c, &m2[0], n2));
+  var ctx: ChatCipher;
+  var crx: ChatCipher;
+  var stx: ChatCipher;
+  var srx: ChatCipher;
+  chat_noise_split(&c, true, &ctx, &crx);
+  chat_noise_split(&s, false, &stx, &srx);
+  check("keys agree one way", chat_same(&ctx.key[0], &srx.key[0], 32));
+  check("keys agree the other way", chat_same(&stx.key[0], &crx.key[0], 32));
+  check("directions differ", !chat_same(&ctx.key[0], &crx.key[0], 32));
+
+  // a client that holds the wrong server key is refused
+  var wsk: uint8[32];
+  var wpk: uint8[32];
+  chat_keypair(&wsk[0], &wpk[0]);
+  var c2: ChatNoise;
+  var s2: ChatNoise;
+  chat_noise_init(&c2, &csk[0], &wpk[0]);
+  chat_noise_init(&s2, &ssk[0], &spk[0]);
+  n1 = chat_noise_write1(&c2, &m1[0]);
+  check("wrong server key is refused", !chat_noise_read1(&s2, &m1[0], n1));
+
+  var sealed: uint8[64];
+  var opened: uint8[64];
+  chat_cipher_seal(&ctx, &sealed[0], msg.chars, (int64)msg.length);
+  check("transport opens", chat_cipher_open(&srx, &opened[0], &sealed[0], (int64)msg.length + 16));
+  check("transport refuses a replay", !chat_cipher_open(&srx, &opened[0], &sealed[0], (int64)msg.length + 16));
+
+  if (fails == 0) { println("all passed"); }
+  return fails;
+}
