@@ -7,11 +7,12 @@ import "std/socket";
 import "std/dns";
 import "std/file";
 import "std/fs";
-import "std/env";
 import "std/time";
 import "chat/proto/noise";
 import "chat/proto/wire";
 import "chat/proto/conn";
+import "chat/client/env_linux" if linux;
+import "chat/client/env_windows" if windows;
 
 export const CS_OFF: int32 = 0;
 export const CS_WAIT: int32 = 1;
@@ -160,47 +161,32 @@ fn write_file(path: string, buf: uint8*, n: int64) -> bool {
   return file_rename(tmp, path) >= 0;
 }
 
+fn append(c: ChatCore*, s: string) {
+  var n: int64 = (int64)s.length;
+  if (c->homelen + n > 1000) { return; }
+  memcpy((rawptr)&c->home[c->homelen], (rawptr)s.chars, n);
+  c->homelen = c->homelen + n;
+}
+
+fn from_env(c: ChatCore*, name: string, tail: string) -> bool {
+  var n: int64 = chat_env(name, &c->home[0], 960);
+  if (n <= 0) { return false; }
+  c->homelen = n;
+  append(c, tail);
+  return true;
+}
+
+// the folder for the key and settings: the one given, $CHAT_HOME, %APPDATA%/chat on
+// windows, $XDG_CONFIG_HOME/chat or ~/.config/chat elsewhere
 fn pick_home(c: ChatCore*, given: string) {
-  var h: string = given;
-  if (h.length == 0) {
-    match (env_get("CHAT_HOME")) {
-      case Some(v): { h = v; }
-      case None: { }
-    }
-  }
-  if (h.length > 0) {
-    set_text(&c->home[0], &c->homelen, 1000, h);
+  if (given.length > 0) {
+    set_text(&c->home[0], &c->homelen, 1000, given);
     return;
   }
-  match (env_get("APPDATA")) {
-    case Some(v): {
-      set_text(&c->home[0], &c->homelen, 990, v);
-      memcpy((rawptr)&c->home[c->homelen], (rawptr)"/chat".chars, 5);
-      c->homelen = c->homelen + 5;
-      return;
-    }
-    case None: { }
-  }
-  match (env_get("XDG_CONFIG_HOME")) {
-    case Some(v): {
-      if (v.length > 0) {
-        set_text(&c->home[0], &c->homelen, 990, v);
-        memcpy((rawptr)&c->home[c->homelen], (rawptr)"/chat".chars, 5);
-        c->homelen = c->homelen + 5;
-        return;
-      }
-    }
-    case None: { }
-  }
-  match (env_get("HOME")) {
-    case Some(v): {
-      set_text(&c->home[0], &c->homelen, 980, v);
-      memcpy((rawptr)&c->home[c->homelen], (rawptr)"/.config/chat".chars, 13);
-      c->homelen = c->homelen + 13;
-      return;
-    }
-    case None: { }
-  }
+  if (from_env(c, "CHAT_HOME", "")) { return; }
+  if (from_env(c, "APPDATA", "/chat")) { return; }
+  if (from_env(c, "XDG_CONFIG_HOME", "/chat")) { return; }
+  if (from_env(c, "HOME", "/.config/chat")) { return; }
   set_text(&c->home[0], &c->homelen, 100, "chat-home");
 }
 
@@ -473,7 +459,7 @@ fn handle(c: ChatCore*, r: ChatRd*, now: int64) {
     c->state = CS_READY;
     c->backoff = BACKOFF_MIN;
     c->last_ping = now;
-    set_status(c, "Connected to {chat_invite_host(&c->inv)}");
+    set_status(c, "Connected as {chat_core_name(c)}");
     for i: int64 in 0..c->npend { send_pending(c, &c->pend[i]); }
   } else if (kind == (int64)S_REFUSE) {
     var why: string = chat_get_str(r);

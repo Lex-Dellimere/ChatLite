@@ -1,0 +1,15 @@
+// one environment variable into buf; its length, or -1 when it is not set.
+// the ansi call, because std/file opens paths with the ansi calls too.
+
+extern fn chat_w_getenv(name: uint8*, buf: uint8*, size: uint32) -> uint32 = "GetEnvironmentVariableA";
+
+export fn chat_env(name: string, buf: uint8*, cap: int64) -> int64 {
+  var z: uint8[64];
+  var n: int64 = (int64)name.length;
+  if (n > 63) { return -1; }
+  for i: int64 in 0..n { z[i] = name.chars[i]; }
+  z[n] = (uint8)0;
+  var got: uint32 = chat_w_getenv(&z[0], buf, (uint32)cap);
+  if (got == (uint32)0 || (int64)got >= cap) { return -1; }
+  return (int64)got;
+}

@@ -1,0 +1,11 @@
+// the local clock's offset from utc, from the c library's reading of /etc/localtime and TZ.
+
+extern fn chat_c_localtime_r(t: int64*, out: uint8*) -> rawptr = "localtime_r";
+
+export fn chat_tz_offset_min(unix_s: int64) -> int32 {
+  var t: int64 = unix_s;
+  // struct tm; tm_gmtoff is the long at byte 40
+  var tm: int64[8];
+  if (chat_c_localtime_r(&t, (uint8*)&tm[0]) == 0) { return 0; }
+  return (int32)(tm[5] / 60);
+}

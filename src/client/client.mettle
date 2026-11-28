@@ -1,0 +1,565 @@
+// the desktop client: a MythicUI window over chat/client/core.
+//
+// the window reads like a ledger of what the team said: one line per
+// message, time and name in the margin, the name only where the speaker
+// changes. channels and who is here sit on a darker strip at the left.
+
+import "std/mem";
+import "std/time";
+import "std/conv";
+import "mythic/mythic";
+import "chat/proto/wire";
+import "chat/client/core";
+import "chat/client/tz_linux" if linux;
+import "chat/client/tz_windows" if windows;
+
+const PAPER: uint32 = 0xFFF4F0E6;
+const STRIP: uint32 = 0xFFE7E1D3;
+const STRIP_HOVER: uint32 = 0xFFDED7C7;
+const STRIP_SEL: uint32 = 0xFFD5CCB8;
+const RULE: uint32 = 0xFFD2C9B5;
+const INK: uint32 = 0xFF201C17;
+const INK2: uint32 = 0xFF675F51;
+const INK3: uint32 = 0xFF948B7B;
+const RED: uint32 = 0xFF9A2E1C;
+const FIELD: uint32 = 0xFFFBF9F3;
+
+const SHOW_STEP: int64 = 300;
+const GROUP_MS: int64 = 300000;
+
+struct App {
+  core: ChatCore;
+  draft: MythicTextBuf;
+  newchan: MythicTextBuf;
+  invite: MythicTextBuf;
+  name: MythicTextBuf;
+  setup: bool;
+  filled: bool;
+  stick: bool;
+  jump: int32;
+  shown_chan: int64;
+  top_id: int64;
+  anchor: float32;
+  prev_max: float32;
+  anchoring: bool;
+  show: int64;
+  tz: int32;
+  tz_at: int64;
+  ticked_us: int64;
+  title_ver: int64;
+  fmt: uint8[64];
+  themed: bool;
+}
+
+var app: App;
+
+fn paper_theme() -> MythicTheme {
+  var t: MythicTheme = mythic_theme_light();
+  var c: MythicColors* = &t.colors;
+  c->bg_window = PAPER;
+  c->bg_surface = PAPER;
+  c->bg_surface_raised = PAPER;
+  c->bg_surface_sunken = STRIP;
+  c->bg_input = FIELD;
+  c->bg_hover = 0x14201C17;
+  c->bg_pressed = 0x24201C17;
+  c->border_subtle = RULE;
+  c->border_default = RULE;
+  c->border_strong = 0xFFB4A991;
+  c->border_control = 0xFFA59A82;
+  c->border_control_hover = INK2;
+  c->text_primary = INK;
+  c->text_secondary = INK2;
+  c->text_tertiary = INK3;
+  c->text_disabled = 0xFFB3AB9B;
+  c->text_on_accent = PAPER;
+  c->accent = INK;
+  c->accent_hover = 0xFF3B352C;
+  c->accent_pressed = 0xFF000000;
+  c->accent_subtle = STRIP;
+  c->accent_subtle_hover = STRIP_HOVER;
+  c->accent_text = RED;
+  c->accent_subtle_text = INK;
+  c->focus_ring = RED;
+  c->focus_glow = 0;
+  c->input_border_focus = INK;
+  c->caret = RED;
+  c->selection = 0x339A2E1C;
+  c->selection_inactive = 0x22201C17;
+  c->btn_secondary_bg = PAPER;
+  c->btn_secondary_bg_hover = STRIP;
+  c->btn_secondary_bg_pressed = STRIP_SEL;
+  c->btn_secondary_border = 0xFFA59A82;
+  c->btn_secondary_border_hover = INK2;
+  c->btn_secondary_border_pressed = INK;
+  c->highlight_accent = 0;
+  c->highlight_secondary = 0;
+  c->elevated_border = 0;
+  c->shadow_color = 0;
+  t.radius.xs = 0.0;
+  t.radius.sm = 0.0;
+  t.radius.md = 0.0;
+  t.radius.lg = 0.0;
+  t.radius.xl = 0.0;
+  t.ctrl.sm.radius = 0.0;
+  t.ctrl.md.radius = 0.0;
+  t.ctrl.lg.radius = 0.0;
+  t.elevation.e1.count = 0;
+  t.elevation.e2.count = 0;
+  t.elevation.e3.count = 0;
+  t.elevation.e4.count = 0;
+  return t;
+}
+
+fn style(font: int32, size: float32, lh: float32) -> MythicTextStyle {
+  var s: MythicTextStyle = { font: font, size: size, line_height: lh };
+  return s;
+}
+
+fn ellipsis(s: MythicTextStyle) -> MythicTextStyle {
+  var o: MythicTextStyle = s;
+  o.flags = MYTHIC_TEXT_ELLIPSIS;
+  return o;
+}
+
+fn wrap(s: MythicTextStyle) -> MythicTextStyle {
+  var o: MythicTextStyle = s;
+  o.flags = MYTHIC_TEXT_WRAP;
+  return o;
+}
+
+fn rule_h(ui: MythicUi*) {
+  mythic_box_begin(ui, { width: mythic_grow(), height: mythic_fixed(1.0), bg: RULE });
+  mythic_end(ui);
+}
+
+fn rule_v(ui: MythicUi*) {
+  mythic_box_begin(ui, { width: mythic_fixed(1.0), height: mythic_grow(), bg: RULE });
+  mythic_end(ui);
+}
+
+fn gap(ui: MythicUi*, h: float32) {
+  mythic_box_begin(ui, { width: mythic_fixed(1.0), height: mythic_fixed(h) });
+  mythic_end(ui);
+}
+
+fn hgap(ui: MythicUi*, w: float32) {
+  mythic_box_begin(ui, { width: mythic_fixed(w), height: mythic_fixed(1.0) });
+  mythic_end(ui);
+}
+
+// ---- time
+
+fn local(ms: int64) -> DateTime {
+  var now: int64 = time_mono_ms();
+  if (app.tz_at == 0 || now - app.tz_at > 60000) {
+    app.tz = chat_tz_offset_min(time_unix());
+    app.tz_at = now;
+  }
+  return time_at_offset(ms * 1000000, app.tz);
+}
+
+fn day_of(ms: int64) -> int64 {
+  return time_floor_div(ms / 1000 + (int64)app.tz * 60, 86400);
+}
+
+fn two(b: uint8*, at: int64, v: int32) -> int64 {
+  b[at] = (uint8)(48 + (v / 10) % 10);
+  b[at + 1] = (uint8)(48 + v % 10);
+  return at + 2;
+}
+
+fn view(p: uint8*, n: int64) -> string {
+  var s: string = "";
+  if (n > 0) { s.chars = (cstring)p; s.length = (uint64)n; }
+  return s;
+}
+
+fn clock(ms: int64) -> string {
+  var d: DateTime = local(ms);
+  var n: int64 = two(&app.fmt[0], 0, d.hour);
+  app.fmt[n] = (uint8)58;
+  n = two(&app.fmt[0], n + 1, d.minute);
+  return view(&app.fmt[0], n);
+}
+
+fn weekday(d: int32) -> string {
+  var names: string[7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+  return names[d % 7];
+}
+
+fn month(m: int32) -> string {
+  var names: string[12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+  return names[(m + 11) % 12];
+}
+
+// ---- the join form
+
+fn fill_form(ui: MythicUi*) {
+  if (app.filled) { return; }
+  app.filled = true;
+  var buf: uint8[512];
+  var n: int64 = chat_core_invite_text(&app.core, &buf[0], 512);
+  mythic_textbuf_set(&app.invite, view(&buf[0], n));
+  mythic_textbuf_set(&app.name, chat_core_name(&app.core));
+}
+
+fn join(ui: MythicUi*) {
+  var inv: string = mythic_textbuf_str(&app.invite);
+  var name: string = str_trim(mythic_textbuf_str(&app.name));
+  if (chat_core_setup(&app.core, inv, name, time_mono_ms())) {
+    app.setup = false;
+    app.shown_chan = -1;
+  }
+}
+
+fn setup_view(ui: MythicUi*) {
+  fill_form(ui);
+  var c: ChatCore* = &app.core;
+  mythic_column_begin(ui, { width: mythic_grow(), height: mythic_grow(), bg: PAPER, pad: mythic_pad(40.0) });
+    gap(ui, 40.0);
+    mythic_column_begin(ui, { width: mythic_fixed(480.0), gap: 14 });
+      mythic_text(ui, "Join a chat server", style(MYTHIC_FONT_SEMIBOLD, 24.0, 32.0), INK);
+      mythic_text(ui, "Ask whoever runs the server for an invite. It holds the server's address, its key and a join code, and the server prints it with --invite.", wrap(style(MYTHIC_FONT_REGULAR, 15.0, 22.0)), INK2);
+      gap(ui, 6.0);
+      mythic_text_input_ex(ui, "Invite", &app.invite, { placeholder: "chat.example.com:7070/key/code", width: mythic_grow() });
+      if (mythic_last(ui).submitted) { join(ui); }
+      mythic_text_input_ex(ui, "Your name", &app.name, { placeholder: "letters, digits, dot, dash", width: mythic_fixed(260.0) });
+      if (mythic_last(ui).submitted) { join(ui); }
+      var why: string = chat_core_status(c);
+      if (why.length > 0 && (c->refused || c->state == CS_OFF)) {
+        mythic_text(ui, why, wrap(style(MYTHIC_FONT_REGULAR, 14.0, 20.0)), RED);
+      }
+      gap(ui, 4.0);
+      mythic_row_begin(ui, { gap: 10 });
+        if (mythic_button_ex(ui, "Join", { variant: MYTHIC_BTN_PRIMARY })) { join(ui); }
+        if (c->has_inv && !c->refused && c->state != CS_OFF) {
+          if (mythic_button_ex(ui, "Back", { variant: MYTHIC_BTN_GHOST })) { app.setup = false; }
+        }
+      mythic_end(ui);
+      gap(ui, 18.0);
+      mythic_text(ui, "This computer's key for the server is kept in {chat_core_home(c)}. Keep that folder to keep your name.", wrap(style(MYTHIC_FONT_REGULAR, 13.0, 18.0)), INK3);
+    mythic_end(ui);
+  mythic_end(ui);
+}
+
+// ---- the strip
+
+fn chan_row(ui: MythicUi*, i: int64) {
+  var c: ChatCore* = &app.core;
+  var ch: ChatChan* = &c->chans[i];
+  var sel: bool = i == c->selected;
+  mythic_push_id_int(ui, i);
+  var id: uint64 = mythic_id(ui, "chan");
+  mythic_row_begin(ui, { id: id, width: mythic_grow(), height: mythic_fixed(30.0), align_y: MYTHIC_ALIGN_CENTER });
+    var r: MythicResp = mythic_interact(ui, id, MYTHIC_FOCUS_ACTIVATE_SPACE | MYTHIC_FOCUS_ACTIVATE_ENTER | MYTHIC_SENSE_CLICK);
+    mythic_focusable(ui, id, MYTHIC_FOCUS_ACTIVATE_SPACE | MYTHIC_FOCUS_ACTIVATE_ENTER);
+    var n: MythicNode* = ui->cur;
+    if (sel) { n->box.bg = STRIP_SEL; } else if (r.hovered) { n->box.bg = STRIP_HOVER; }
+    var bar: uint32 = 0;
+    if (sel) { bar = INK; }
+    mythic_box_begin(ui, { width: mythic_fixed(3.0), height: mythic_grow(), bg: bar });
+    mythic_end(ui);
+    hgap(ui, 15.0);
+    var font: int32 = MYTHIC_FONT_REGULAR;
+    var color: uint32 = INK2;
+    if (sel || ch->unread > 0) {
+      font = MYTHIC_FONT_SEMIBOLD;
+      color = INK;
+    }
+    mythic_text(ui, "#{chat_chan_name(ch)}", ellipsis(style(font, 14.0, 20.0)), color);
+    mythic_spacer(ui);
+    if (ch->unread > 0) {
+      mythic_text(ui, "{ch->unread}", style(MYTHIC_FONT_SEMIBOLD, 13.0, 18.0), RED);
+    }
+    hgap(ui, 16.0);
+  mythic_end(ui);
+  mythic_pop_id(ui);
+  if (r.clicked) { chat_core_select(c, i); }
+}
+
+fn strip(ui: MythicUi*) {
+  var c: ChatCore* = &app.core;
+  mythic_column_begin(ui, { width: mythic_fixed(232.0), height: mythic_grow(), bg: STRIP });
+    mythic_column_begin(ui, { width: mythic_grow(), pad: mythic_pad_xy(18.0, 18.0), gap: 3 });
+      mythic_text(ui, chat_invite_host(&c->inv), ellipsis(style(MYTHIC_FONT_SEMIBOLD, 15.0, 20.0)), INK);
+      var tone: uint32 = INK2;
+      if (c->state != CS_READY) { tone = RED; }
+      mythic_text(ui, chat_core_status(c), wrap(style(MYTHIC_FONT_REGULAR, 13.0, 18.0)), tone);
+    mythic_end(ui);
+    mythic_column_begin(ui, { width: mythic_grow(), pad: mythic_pad_xy(18.0, 6.0) });
+      mythic_text(ui, "Channels", style(MYTHIC_FONT_MEDIUM, 13.0, 18.0), INK3);
+    mythic_end(ui);
+    for i: int64 in 0..c->nchans { chan_row(ui, i); }
+    mythic_column_begin(ui, { width: mythic_grow(), pad: mythic_pad_xy(14.0, 8.0) });
+      mythic_text_input_ex(ui, "##newchan", &app.newchan, { placeholder: "New channel", size: MYTHIC_CTRL_SM, width: mythic_grow() });
+      if (mythic_last(ui).submitted) {
+        var want: string = str_trim(mythic_textbuf_str(&app.newchan));
+        if (want.length > 0) {
+          chat_core_create(c, want);
+          mythic_textbuf_set(&app.newchan, "");
+        }
+      }
+    mythic_end(ui);
+    gap(ui, 14.0);
+    mythic_column_begin(ui, { width: mythic_grow(), pad: mythic_pad_xy(18.0, 0.0), gap: 4 });
+      mythic_text(ui, "Here now", style(MYTHIC_FONT_MEDIUM, 13.0, 18.0), INK3);
+      gap(ui, 2.0);
+      if (c->nonline == 0) {
+        mythic_text(ui, "Nobody you can see", style(MYTHIC_FONT_REGULAR, 14.0, 20.0), INK3);
+      }
+      for i: int64 in 0..c->nonline {
+        var who: string = chat_core_online(c, i);
+        if (who == chat_core_name(c)) {
+          mythic_text(ui, "{who}, you", ellipsis(style(MYTHIC_FONT_REGULAR, 14.0, 20.0)), INK);
+        } else {
+          mythic_text(ui, who, ellipsis(style(MYTHIC_FONT_REGULAR, 14.0, 20.0)), INK);
+        }
+      }
+    mythic_end(ui);
+    mythic_spacer(ui);
+    mythic_column_begin(ui, { width: mythic_grow(), pad: mythic_pad_xy(10.0, 12.0) });
+      if (mythic_button_ex(ui, "Change server or name", { variant: MYTHIC_BTN_GHOST, size: MYTHIC_CTRL_SM })) {
+        app.setup = true;
+        app.filled = false;
+      }
+    mythic_end(ui);
+  mythic_end(ui);
+  rule_v(ui);
+}
+
+// ---- the log
+
+fn day_line(ui: MythicUi*, ms: int64) {
+  var d: DateTime = local(ms);
+  var today: DateTime = local(time_unix_ms());
+  var text: string = "{weekday(d.weekday)} {d.day} {month(d.month)}";
+  if (d.year != today.year) { text = "{weekday(d.weekday)} {d.day} {month(d.month)} {d.year}"; }
+  mythic_row_begin(ui, { width: mythic_grow(), pad: mythic_pad_xy(28.0, 0.0), gap: 12, align_y: MYTHIC_ALIGN_CENTER });
+    mythic_text(ui, text, style(MYTHIC_FONT_MEDIUM, 13.0, 18.0), INK2);
+    rule_h(ui);
+  mythic_end(ui);
+}
+
+fn line(ui: MythicUi*, time: string, author: string, text: string, first: bool, color: uint32, who_color: uint32) {
+  mythic_row_begin(ui, { width: mythic_grow(), pad: mythic_pad_xy(28.0, 1.0), gap: 14 });
+    mythic_box_begin(ui, { width: mythic_fixed(40.0) });
+      if (first) { mythic_text(ui, time, style(MYTHIC_FONT_MONO, 12.0, 21.0), INK3); }
+    mythic_end(ui);
+    mythic_box_begin(ui, { width: mythic_fixed(96.0) });
+      if (first) { mythic_text(ui, author, ellipsis(style(MYTHIC_FONT_SEMIBOLD, 14.0, 21.0)), who_color); }
+    mythic_end(ui);
+    mythic_text(ui, text, wrap(style(MYTHIC_FONT_REGULAR, 15.0, 21.0)), color);
+    ui->last_node->box.width = mythic_grow();
+  mythic_end(ui);
+}
+
+fn scroll_rules(ui: MythicUi*, st: MythicScrollState*, ch: ChatChan*, start: int64) {
+  var maxy: float32 = st->content.y - st->view.y;
+  if (maxy < 0.0) { maxy = 0.0; }
+  var top: int64 = -1;
+  if (start < ch->n) { top = ch->msgs[start]->id; }
+  if (app.anchoring && st->content.y != app.anchor) {
+    var dy: float32 = st->content.y - app.anchor;
+    st->target.y = st->target.y + dy;
+    st->off.y = st->off.y + dy;
+    st->base.y = st->base.y + dy;
+    app.anchoring = false;
+  }
+  if (top != app.top_id) {
+    if (app.top_id >= 0 && top >= 0 && top < app.top_id && !app.stick) {
+      app.anchoring = true;
+      app.anchor = st->content.y;
+    }
+    app.top_id = top;
+  }
+  if (app.jump > 0) {
+    app.jump = app.jump - 1;
+    st->target.y = maxy;
+    st->off.y = maxy;
+    st->base.y = maxy;
+    app.stick = true;
+    app.prev_max = maxy;
+    return;
+  }
+  // at the bottom as the last frame laid it out: then follow what arrived since
+  app.stick = st->target.y >= app.prev_max - 2.0;
+  app.prev_max = maxy;
+  if (app.stick) { st->target.y = maxy; }
+}
+
+fn log_view(ui: MythicUi*, sel: int64) {
+  var c: ChatCore* = &app.core;
+  var ch: ChatChan* = &c->chans[sel];
+  if (app.shown_chan != sel) {
+    app.shown_chan = sel;
+    app.show = SHOW_STEP;
+    app.jump = 3;
+    app.top_id = -1;
+    app.anchoring = false;
+  }
+  var start: int64 = ch->n - app.show;
+  if (start < 0) { start = 0; }
+  mythic_push_id_int(ui, sel);
+  var sid: uint64 = mythic_id(ui, "log");
+  var st: MythicScrollState* = mythic_map_get<MythicScrollState>(&ui->scrolls, sid, true);
+  scroll_rules(ui, st, ch, start);
+  mythic_scroll_begin(ui, "log", { width: mythic_grow(), height: mythic_grow(), pad: mythic_pad_xy(0.0, 14.0), gap: 0 });
+    if (start > 0 || ch->more) {
+      mythic_row_begin(ui, { width: mythic_grow(), pad: mythic_pad_xy(22.0, 6.0) });
+        if (ch->asking) {
+          mythic_text(ui, "Loading older messages", style(MYTHIC_FONT_REGULAR, 14.0, 20.0), INK3);
+        } else if (mythic_button_ex(ui, "Older messages", { variant: MYTHIC_BTN_GHOST, size: MYTHIC_CTRL_SM })) {
+          if (start > 0) { app.show = app.show + SHOW_STEP; } else { chat_core_older(c, sel); }
+        }
+      mythic_end(ui);
+    } else if (ch->n > 0) {
+      mythic_row_begin(ui, { width: mythic_grow(), pad: mythic_pad_xy(28.0, 6.0) });
+        mythic_text(ui, "This is where #{chat_chan_name(ch)} begins.", style(MYTHIC_FONT_REGULAR, 14.0, 20.0), INK3);
+      mythic_end(ui);
+    }
+    var me: string = chat_core_name(c);
+    var prev_day: int64 = -1;
+    var prev_time: int64 = 0;
+    var prev_author: string = "";
+    for i: int64 in start..ch->n {
+      var m: ChatMsg* = ch->msgs[i];
+      var day: int64 = day_of(m->time);
+      var author: string = chat_msg_author(m);
+      if (day != prev_day) {
+        gap(ui, 10.0);
+        day_line(ui, m->time);
+        gap(ui, 4.0);
+        prev_day = day;
+        prev_author = "";
+      }
+      var first: bool = author != prev_author || m->time - prev_time > GROUP_MS;
+      if (first && i > start) { gap(ui, 7.0); }
+      var who: uint32 = INK;
+      if (author == me) { who = RED; }
+      line(ui, clock(m->time), author, chat_msg_text(m), first, INK, who);
+      prev_author = author;
+      prev_time = m->time;
+    }
+    var name: string = chat_chan_name(ch);
+    var firstp: bool = true;
+    for i: int64 in 0..c->npend {
+      var p: ChatPend* = &c->pend[i];
+      if (chat_pend_chan(p) == name) {
+        if (firstp) { gap(ui, 7.0); }
+        line(ui, "", me, chat_pend_text(p), firstp, INK3, INK3);
+        firstp = false;
+      }
+    }
+    if (ch->n == 0 && c->npend == 0) {
+      mythic_row_begin(ui, { width: mythic_grow(), pad: mythic_pad_xy(28.0, 6.0) });
+        mythic_text(ui, "Nothing said here yet.", style(MYTHIC_FONT_REGULAR, 15.0, 21.0), INK3);
+      mythic_end(ui);
+    }
+  mythic_end(ui);
+  mythic_pop_id(ui);
+}
+
+fn send_draft(ui: MythicUi*, sel: int64) {
+  var text: string = str_trim(mythic_textbuf_str(&app.draft));
+  if (text.length == 0) { return; }
+  chat_core_say(&app.core, sel, text);
+  mythic_textbuf_set(&app.draft, "");
+  app.jump = 2;
+}
+
+fn main_view(ui: MythicUi*) {
+  var c: ChatCore* = &app.core;
+  if (c->nchans == 0) {
+    mythic_column_begin(ui, { width: mythic_grow(), height: mythic_grow(), pad: mythic_pad(40.0) });
+      mythic_text(ui, "Waiting for the server to send its channels.", style(MYTHIC_FONT_REGULAR, 15.0, 21.0), INK3);
+    mythic_end(ui);
+    return;
+  }
+  var sel: int64 = c->selected;
+  if (sel < 0 || sel >= c->nchans) {
+    sel = 0;
+    chat_core_select(c, 0);
+  }
+  var ch: ChatChan* = &c->chans[sel];
+  mythic_column_begin(ui, { width: mythic_grow(), height: mythic_grow() });
+    mythic_row_begin(ui, { width: mythic_grow(), pad: mythic_pad_xy(28.0, 16.0), align_y: MYTHIC_ALIGN_CENTER, gap: 16 });
+      mythic_text(ui, "#{chat_chan_name(ch)}", style(MYTHIC_FONT_SEMIBOLD, 20.0, 28.0), INK);
+      mythic_spacer(ui);
+      var notice: string = chat_core_notice(c, time_mono_ms());
+      if (notice.length > 0) {
+        mythic_text(ui, notice, ellipsis(style(MYTHIC_FONT_REGULAR, 13.0, 18.0)), RED);
+        mythic_request_frame_in(ui, 1000);
+      }
+    mythic_end(ui);
+    rule_h(ui);
+    log_view(ui, sel);
+    rule_h(ui);
+    mythic_row_begin(ui, { width: mythic_grow(), pad: mythic_pad_xy(24.0, 14.0), gap: 10, align_y: MYTHIC_ALIGN_CENTER });
+      mythic_text_input_ex(ui, "##draft", &app.draft, { placeholder: "Write to #{chat_chan_name(ch)}", width: mythic_grow(), size: MYTHIC_CTRL_LG });
+      if (mythic_last(ui).submitted) { send_draft(ui, sel); }
+      if (mythic_button_ex(ui, "Send", { variant: MYTHIC_BTN_PRIMARY, size: MYTHIC_CTRL_LG })) { send_draft(ui, sel); }
+    mythic_end(ui);
+  mythic_end(ui);
+}
+
+fn title(ui: MythicUi*) {
+  var c: ChatCore* = &app.core;
+  var v: int64 = c->version * 4 + (int64)c->state;
+  if (app.setup) { v = -1; }
+  if (v == app.title_ver) { return; }
+  app.title_ver = v;
+  if (app.setup || c->state == CS_OFF || c->nchans == 0) {
+    mythic_set_title(ui, "Chat");
+    return;
+  }
+  var unread: int64 = 0;
+  for i: int64 in 0..c->nchans { unread = unread + (int64)c->chans[i].unread; }
+  var sel: int64 = c->selected;
+  if (sel < 0 || sel >= c->nchans) { sel = 0; }
+  var t: string = "#{chat_chan_name(&c->chans[sel])} on {chat_invite_host(&c->inv)}";
+  if (unread > 0) { t = "({unread}) #{chat_chan_name(&c->chans[sel])} on {chat_invite_host(&c->inv)}"; }
+  mythic_set_title(ui, t);
+}
+
+fn frame(ui: MythicUi*, ud: rawptr) {
+  var c: ChatCore* = &app.core;
+  var now: int64 = mythic_time_us(ui);
+  if (now != app.ticked_us) {
+    app.ticked_us = now;
+    chat_core_tick(c, time_mono_ms());
+  }
+  mythic_request_frame_in(ui, 100);
+  if (!app.themed) {
+    mythic_set_theme(ui, paper_theme());
+    app.themed = true;
+  }
+  title(ui);
+  if (app.setup || c->state == CS_OFF) {
+    setup_view(ui);
+    return;
+  }
+  mythic_row_begin(ui, { width: mythic_grow(), height: mythic_grow(), bg: PAPER });
+    strip(ui);
+    main_view(ui);
+  mythic_end(ui);
+}
+
+fn main(argc: int32, argv: cstring*) -> int32 {
+  var home: string = "";
+  var i: int32 = 1;
+  while (i + 1 < argc) {
+    if (str_from_cstr(argv[i]) == "--home") { home = str_from_cstr(argv[i + 1]); }
+    i = i + 2;
+  }
+  chat_core_init(&app.core, home);
+  app.shown_chan = -1;
+  app.top_id = -1;
+  app.title_ver = -2;
+  app.stick = true;
+  app.draft.max_len = CHAT_TEXT_MAX;
+  app.newchan.max_len = CHAT_CHANNEL_MAX;
+  app.name.max_len = CHAT_NAME_MAX;
+  app.invite.max_len = 400;
+  return mythic_run({ title: "Chat", width: 1040.0, height: 700.0, min_width: 640.0, min_height: 420.0 }, &frame, (rawptr)&app);
+}
