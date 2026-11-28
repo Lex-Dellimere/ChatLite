@@ -79,16 +79,32 @@ SYNC=""
 
 # a record cut short by a crash is dropped, and the rest stays
 stop_server
-sz=$(stat -c %s $T/srv/chat.log)
-printf '\x40\x00\x00\x00\x03abc' >> $T/srv/chat.log
+sz=$(stat -c %s $T/srv/rooms/general.log)
+printf '\x40\x00\x00\x00\x03abc' >> $T/srv/rooms/general.log
 start_server
-has $T/server.log "was cut short" "a torn record is noticed"
 $B/bot --home $T/lin --for 2000 > $T/lin5.log
+has $T/server.log "was cut short" "a torn record is noticed"
 has $T/lin5.log "<ada> first from ada" "history is still there after a torn record"
-[ "$(stat -c %s $T/srv/chat.log)" -eq "$sz" ] && pass "the log is cut back to the last whole record" || fail "the log is cut back"
+[ "$(stat -c %s $T/srv/rooms/general.log)" -eq "$sz" ] && pass "the log is cut back to the last whole record" || fail "the log is cut back"
 
+# a room whose handler crashes is started again by alph with the same pid, from its file
 stop_server
+SYNC="--test-crash"
+start_server
+$B/bot --home $T/ada --gap 400 --say "/crash" --say "after the crash" --for 3000 > $T/ada6.log
+$B/bot --home $T/lin --for 1500 > $T/lin6.log
+has $T/server.log "#general crashed and starts again" "a crashed room is started again"
+has $T/lin6.log "<ada> after the crash" "the room takes lines after its restart"
+has $T/lin6.log "<ada> first from ada" "the room still has its history after the restart"
+SYNC=""
+
+# the record of the last messages each core ran is there after a kill
+kill -9 $SRV; wait $SRV 2>/dev/null
+$B/server --data $T/srv --show-record > $T/record.txt
+grep -qE " 20 " $T/record.txt && pass "the record after a kill shows the last lines sent to a room" || fail "the record after a kill"
+
 echo "server log:"; sed 's/^/  /' $T/server.log | tail -12
+[ -n "${KEEP:-}" ] && cp $T/record.txt "$KEEP"
 rm -rf $T
 [ $fails -eq 0 ] && echo "all passed" || echo "$fails failed"
 exit $fails

@@ -8,7 +8,7 @@
 
 import "std/mem";
 
-export const CHAT_VERSION: int32 = 1;
+export const CHAT_VERSION: int32 = 2;
 export const CHAT_PORT: int32 = 7070;
 export const CHAT_FRAME_MAX: int64 = 65535;
 export const CHAT_NAME_MAX: int64 = 20;
@@ -17,7 +17,7 @@ export const CHAT_TEXT_MAX: int64 = 4000;
 export const CHAT_HISTORY_MAX: int32 = 200;
 
 // client to server
-export const C_HELLO: int32 = 1;     // u8 version, str name, str join code, u64 last id seen
+export const C_HELLO: int32 = 1;     // u8 version, str name, str join code, u16 count, then str channel, u64 last id seen there
 export const C_SEND: int32 = 2;      // u32 token, str channel, text
 export const C_CREATE: int32 = 3;    // str channel
 export const C_HISTORY: int32 = 4;   // str channel, u64 before id, u16 count
@@ -26,7 +26,7 @@ export const C_PING: int32 = 5;
 // server to client
 export const S_WELCOME: int32 = 10;  // str your name, u16 count, str channel for each
 export const S_REFUSE: int32 = 11;   // str reason; the server closes after it
-export const S_MSG: int32 = 12;      // u64 id, u64 unix ms, u32 token, u8 flags, str channel, str author, text
+export const S_MSG: int32 = 12;      // u64 id in its channel, u64 unix ms, u32 token, u8 flags, str channel, str author, text
 export const S_SYNCED: int32 = 13;   // str channel, u8 older exist, u8 drop what you hold
 export const S_CHANNEL: int32 = 14;  // str channel
 export const S_PRESENCE: int32 = 15; // str name, u8 online
@@ -34,6 +34,8 @@ export const S_PONG: int32 = 16;
 export const S_NOTICE: int32 = 17;   // u32 token of a message not taken (0 if none), str text
 
 export const CHAT_MSG_OLD: int32 = 1;
+// where the token sits in an S_MSG
+export const CHAT_TOKEN_AT: int64 = 17;
 
 export struct ChatBuf {
   p: uint8*;

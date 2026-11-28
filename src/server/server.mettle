@@ -1,86 +1,228 @@
-// the chat server: one thread, one poll loop, every client on a non-blocking socket.
+// the chat server, on alph.
 //
-// everything that must outlive a restart goes to one append-only file,
-// data/chat.log: users, channels and messages as records that each carry a
-// length and a checksum. at start the file is read back into memory; a
-// record cut short by a crash is dropped and the file is cut back to the
-// last whole one.
+// every core runs a door actor that holds the connections given to it: the
+// core's node waits on their sockets itself (src/poll), and the door reads,
+// opens and seals every frame of them. the hall actor knows the users, the
+// channels and who is connected. each channel is a room actor that keeps its
+// lines in memory and in a file of its own. the hall and the rooms are kept
+// actors: when a handler crashes, alph sets their state up again from their
+// files and they go on with the same pid and the mail they had, so nothing
+// that knows them has to learn anything new.
+//
+// actors pass pointers in their messages: a post is a heap block of whole
+// messages for a door to seal and send, freed by the door.
+//
+// a record of the last messages each core ran is kept in data/record, a
+// file the kernel keeps even when the process is killed. read it with
+// --show-record.
 
 import "std/io";
 import "std/mem";
-import "std/socket";
 import "std/file";
 import "std/fs";
 import "std/time";
 import "std/conv";
+import "std/socket";
+import "port/port";
+import "port/sys";
+import "port/net";
+import "alph/sys/atomic";
+import "alph/actor/actor";
+import "alph/cores/cores";
+import "alph/cores/lanes";
+import "alph/time/wheel";
+import "alph/life/life";
+import "alph/poll/poll";
+import "alph/record/record";
+import "alph/record/file";
+import "alph/record/show";
 import "chat/proto/noise";
 import "chat/proto/wire";
 import "chat/proto/conn";
 
-const MAX_CLIENTS: int64 = 256;
-const MAX_CHANNELS: int64 = 200;
+const CORES: int64 = 8;
+const SLOTS: int64 = 80;          // actors a core: its door, maybe the hall, its share of the rooms
+const ROOM: int64 = 2048;         // messages a mailbox
+const LANE: int64 = 2048;         // letters a lane between two cores
+const FDS: int64 = 4096;          // a connection is known by its descriptor
+const ROOMS: int64 = 64;          // channels at most
 const SHAKE_MS: int64 = 10000;
 const IDLE_MS: int64 = 90000;
-// a client may send this many messages at once, and gets one more back every 500 ms
+const TICK_MS: Word = 1000;
+// a client may send this many lines at once, and gets one more back every 500 ms
 const BURST: int64 = 20;
 const REFILL_MS: int64 = 500;
+const RECORD_BYTES: int64 = 4194304;
+
+// to a door
+const TAG_IO: Word = 1;          // from the poll: arg the descriptor, ref what is ready
+const TAG_ACCEPT: Word = 2;      // from the poll: the listener is ready
+const TAG_ADOPT: Word = 3;       // arg a new connection's descriptor
+const TAG_MORE: Word = 4;        // to itself: arg a descriptor that may hold more to read
+const TAG_TICK: Word = 5;        // from the wheel
+const TAG_POST: Word = 6;        // arg a Post
+// to the hall
+const TAG_LOGIN: Word = 10;      // arg a Login
+const TAG_GONE: Word = 11;       // arg the user whose connection closed
+const TAG_CREATE: Word = 12;     // arg a Create
+// to a room
+const TAG_SAY: Word = 20;        // arg a Say
+const TAG_SYNC: Word = 21;       // arg an Ask
+const TAG_HISTORY: Word = 22;    // arg an Ask
 
 const REC_USER: int64 = 1;
 const REC_CHANNEL: int64 = 2;
 const REC_MSG: int64 = 3;
 
+// messages for one connection (all 0) or for every connection a door has
+// signed in (all 1), each a two-byte length and the message. when the post
+// says so, the connection fd, turn learns it is signed in as user.
+struct Post {
+  fd: int64;
+  turn: int64;
+  all: int64;
+  close: int64;
+  user: int64;          // -1, or the user the connection is now
+  name: uint8[24];
+  nlen: int64;
+  tok_fd: int64;       // with all: the connection that sent the line, and its token
+  tok_turn: int64;
+  token: int64;
+  n: int64;
+}
+
+struct Conn {
+  cc: ChatConn;
+  open: int64;
+  turn: int64;
+  user: int64;          // -1 until signed in
+  asked: int64;         // its hello went to the hall
+  name: uint8[24];
+  nlen: int64;
+  born: int64;
+  tokens: int64;
+  refill: int64;
+  lasts: uint8*;       // the hello's channels and ids, until it is signed in
+  nlasts: int64;
+}
+
+struct Door {
+  core: int64;
+  pid: Word;
+  listener: int64;
+  next: int64;
+}
+
+struct Login {
+  core: int64;
+  fd: int64;
+  turn: int64;
+  key: uint8[32];
+  name: uint8[24];
+  nlen: int64;
+  code: uint8[64];
+  clen: int64;
+}
+
+struct Create {
+  core: int64;
+  fd: int64;
+  turn: int64;
+  name: uint8[32];
+  nlen: int64;
+}
+
+struct Say {
+  core: int64;
+  fd: int64;
+  turn: int64;
+  token: int64;
+  author: uint8[24];
+  alen: int64;
+  tlen: int64;
+}
+
+struct Ask {
+  core: int64;
+  fd: int64;
+  turn: int64;
+  last: int64;          // sync: the newest id the client holds; history: the id to go back from
+  count: int64;
+}
+
 struct User {
   key: uint8[32];
   name: uint8[24];
   nlen: int64;
-  online: int32;
 }
 
-struct Msg {
+struct Hall {
+  pid: Word;
+  users: User*;
+  nusers: int64;
+  cap: int64;
+  ufd: int64;
+  uend: int64;
+  cfd: int64;
+  cend: int64;
+  online: int64[4096];  // connections signed in, by user; kept across a restart
+}
+
+struct Line {
   id: int64;
   time: int64;
-  chan: int64;
-  author: uint8*;
   alen: int64;
-  text: uint8*;
   tlen: int64;
 }
 
-struct Chan {
-  name: uint8[32];
-  nlen: int64;
-  msgs: Msg**;
+struct RoomState {
+  idx: int64;
+  pid: Word;
+  opened: int64;
+  fd: int64;
+  end: int64;
+  lines: Line**;
   n: int64;
   cap: int64;
+  next_id: int64;
 }
 
-struct Client {
-  conn: ChatConn;
-  user: int64;
-  born: int64;
-  tokens: int64;
-  refill: int64;
-  dead: bool;
-}
+var g_cores: AlphCores;
+var g_core: AlphCore[8];
+var g_actors: AlphActor[640];
+var g_mail: AlphMsg[1310720];
+var g_lanes: AlphLane[64];
+var g_letters: AlphLetter[131072];
+var g_wheel: AlphWheel;
+var g_timers: AlphWheelTimer[256];
+var g_spokes: Word[64];
+var g_life: AlphLife;
+var g_watches: AlphWatch[4];
+var g_keeps: AlphKeep[80];
+var g_poll: AlphPoll[8];
+var g_ears: AlphEar[32768];
+var g_records: AlphRecord[8];
+var g_count: int64 = 1;
 
-var users: User* = (User*)0;
-var nusers: int64 = 0;
-var capusers: int64 = 0;
-var chans: Chan* = (Chan*)0;
-var nchans: int64 = 0;
-var capchans: int64 = 0;
-var clients: Client** = (Client**)0;
-var nclients: int64 = 0;
-var next_id: int64 = 1;
-var nmsgs: int64 = 0;
-var logfd: int64 = -1;
-var logend: int64 = 0;
-var server_sk: uint8[32];
-var server_pk: uint8[32];
-var join_code: uint8[64];
-var join_len: int64 = 0;
-var out: ChatBuf;
-var sync_max: int64 = 200;
+var g_doors: Door[8];
+var g_conns: Conn[4096];
+var g_hall: Hall;
+var g_hall_pid: Word = 0;
+var g_rooms: RoomState[64];
+// the channels, written by the hall only: a name is set before g_open counts it
+var g_room_name: uint8[2048];
+var g_room_nlen: int64[64];
+var g_room_pid: Word[64];
+var g_open: int64 = 0;
+
+var g_dir: uint8[1024];
+var g_dirlen: int64 = 0;
+var g_sync_max: int64 = 200;
+var g_test_crash: bool = false;
+var g_server_sk: uint8[32];
+var g_server_pk: uint8[32];
+var g_join: uint8[64];
+var g_join_len: int64 = 0;
 
 fn view(p: uint8*, n: int64) -> string {
   var s: string = "";
@@ -88,118 +230,38 @@ fn view(p: uint8*, n: int64) -> string {
   return s;
 }
 
-fn user_name(u: int64) -> string { return view(&users[u].name[0], users[u].nlen); }
-fn chan_name(c: int64) -> string { return view(&chans[c].name[0], chans[c].nlen); }
+fn dir() -> string { return view(&g_dir[0], g_dirlen); }
+fn room_name(i: int64) -> string { return view(&g_room_name[i * 32], g_room_nlen[i]); }
+fn opened_rooms() -> int64 { return (int64)alph_atomic_load(&g_open); }
+
+fn find_room(name: string) -> int64 {
+  var n: int64 = opened_rooms();
+  for i: int64 in 0..n {
+    if (room_name(i) == name) { return i; }
+  }
+  return -1;
+}
+
+fn now_ms() -> int64 { return time_mono_ms(); }
+
+fn copy_in(dst: uint8*, len: int64*, cap: int64, s: string) {
+  var n: int64 = (int64)s.length;
+  if (n > cap) { n = cap; }
+  if (n > 0) { memcpy((rawptr)dst, (rawptr)s.chars, n); }
+  *len = n;
+}
 
 fn grow(p: rawptr, n: int64, cap: int64*, size: int64) -> rawptr {
   if (n < *cap) { return p; }
   var c: int64 = *cap * 2;
   if (c < 16) { c = 16; }
   var q: rawptr = realloc(p, c * size);
-  if (q == 0) {
-    println("out of memory");
-    return p;
-  }
+  if (q == 0) { return p; }
   *cap = c;
   return q;
 }
 
-fn lower(c: int32) -> int32 {
-  if (c >= 65 && c <= 90) { return c + 32; }
-  return c;
-}
-
-fn same_name(a: string, b: string) -> bool {
-  if (a.length != b.length) { return false; }
-  for i: int64 in 0..(int64)a.length {
-    if (lower((int32)(uint8)a.chars[i]) != lower((int32)(uint8)b.chars[i])) { return false; }
-  }
-  return true;
-}
-
-fn find_user_key(key: uint8*) -> int64 {
-  for i: int64 in 0..nusers {
-    if (chat_same(&users[i].key[0], key, 32)) { return i; }
-  }
-  return -1;
-}
-
-fn find_user_name(name: string) -> int64 {
-  for i: int64 in 0..nusers {
-    if (same_name(user_name(i), name)) { return i; }
-  }
-  return -1;
-}
-
-fn find_chan(name: string) -> int64 {
-  for i: int64 in 0..nchans {
-    if (chan_name(i) == name) { return i; }
-  }
-  return -1;
-}
-
-fn add_user(key: uint8*, name: string) -> int64 {
-  users = (User*)grow((rawptr)users, nusers, &capusers, (int64)sizeof(User));
-  var u: User* = &users[nusers];
-  memset((rawptr)u, 0, (int64)sizeof(User));
-  memcpy((rawptr)&u->key[0], (rawptr)key, 32);
-  var n: int64 = (int64)name.length;
-  if (n > CHAT_NAME_MAX) { n = CHAT_NAME_MAX; }
-  memcpy((rawptr)&u->name[0], (rawptr)name.chars, n);
-  u->nlen = n;
-  nusers = nusers + 1;
-  return nusers - 1;
-}
-
-fn add_chan(name: string) -> int64 {
-  chans = (Chan*)grow((rawptr)chans, nchans, &capchans, (int64)sizeof(Chan));
-  var c: Chan* = &chans[nchans];
-  memset((rawptr)c, 0, (int64)sizeof(Chan));
-  var n: int64 = (int64)name.length;
-  if (n > CHAT_CHANNEL_MAX) { n = CHAT_CHANNEL_MAX; }
-  memcpy((rawptr)&c->name[0], (rawptr)name.chars, n);
-  c->nlen = n;
-  nchans = nchans + 1;
-  return nchans - 1;
-}
-
-// the message keeps its own copy of author and text, in the same block
-fn add_msg(id: int64, time: int64, chan: int64, author: string, text: string) -> Msg* {
-  var al: int64 = (int64)author.length;
-  var tl: int64 = (int64)text.length;
-  var m: Msg* = (Msg*)malloc((int64)sizeof(Msg) + al + tl);
-  if (m == 0) { return m; }
-  var tail: uint8* = (uint8*)m + (int64)sizeof(Msg);
-  m->id = id;
-  m->time = time;
-  m->chan = chan;
-  m->author = tail;
-  m->alen = al;
-  m->text = &tail[al];
-  m->tlen = tl;
-  if (al > 0) { memcpy((rawptr)m->author, (rawptr)author.chars, al); }
-  if (tl > 0) { memcpy((rawptr)m->text, (rawptr)text.chars, tl); }
-  var c: Chan* = &chans[chan];
-  c->msgs = (Msg**)grow((rawptr)c->msgs, c->n, &c->cap, 8);
-  c->msgs[c->n] = m;
-  c->n = c->n + 1;
-  if (id >= next_id) { next_id = id + 1; }
-  nmsgs = nmsgs + 1;
-  return m;
-}
-
-// index of the first message in channel c whose id is above id
-fn first_after(c: Chan*, id: int64) -> int64 {
-  var lo: int64 = 0;
-  var hi: int64 = c->n;
-  while (lo < hi) {
-    var mid: int64 = (lo + hi) / 2;
-    if (c->msgs[mid]->id <= id) { lo = mid + 1; } else { hi = mid; }
-  }
-  return lo;
-}
-
-// ---- the log file
+// ---- files of records: a length, the body, a checksum
 
 fn fnv(p: uint8*, n: int64) -> int64 {
   var h: uint32 = (uint32)2166136261;
@@ -214,42 +276,15 @@ fn le32(p: uint8*) -> int64 {
   return (int64)p[0] | ((int64)p[1] << 8) | ((int64)p[2] << 16) | ((int64)p[3] << 24);
 }
 
-fn log_apply(body: uint8*, n: int64) {
-  var r: ChatRd = chat_rd(body, n);
-  var kind: int64 = chat_get_u8(&r);
-  if (kind == REC_USER) {
-    var key: uint8[32];
-    chat_get_raw(&r, &key[0], 32);
-    var name: string = chat_get_str(&r);
-    if (!r.bad && find_user_key(&key[0]) < 0) { add_user(&key[0], name); }
-  } else if (kind == REC_CHANNEL) {
-    var name: string = chat_get_str(&r);
-    if (!r.bad && find_chan(name) < 0) { add_chan(name); }
-  } else if (kind == REC_MSG) {
-    var id: int64 = chat_get_u64(&r);
-    var time: int64 = chat_get_u64(&r);
-    var chan: string = chat_get_str(&r);
-    var author: string = chat_get_str(&r);
-    var text: string = chat_get_text(&r);
-    if (r.bad) { return; }
-    var c: int64 = find_chan(chan);
-    if (c < 0) { c = add_chan(chan); }
-    add_msg(id, time, c, author, text);
-  }
-}
-
-fn log_open(path: string) -> bool {
-  logfd = file_open(path, FILE_READ | FILE_WRITE | FILE_CREATE);
-  if (logfd < 0) {
-    println("cannot open {path}: error {-logfd}");
-    return false;
-  }
-  var size: int64 = file_size(logfd);
+// reads a file of records into a buffer; *good is where the last whole one ends.
+// a record cut short by a crash is dropped and the file cut back to it.
+fn load_file(fd: int64, path: string, good: int64*) -> uint8* {
+  var size: int64 = file_size(fd);
   if (size < 0) { size = 0; }
   var buf: uint8* = (uint8*)malloc(size + 8);
   var got: int64 = 0;
   while (got < size) {
-    var r: int64 = file_read_at(logfd, &buf[got], size - got, got);
+    var r: int64 = file_read_at(fd, &buf[got], size - got, got);
     if (r <= 0) { break; }
     got = got + r;
   }
@@ -258,40 +293,885 @@ fn log_open(path: string) -> bool {
     var len: int64 = le32(&buf[at]);
     if (len < 1 || at + 8 + len > got) { break; }
     if (le32(&buf[at + 4 + len]) != fnv(&buf[at + 4], len)) { break; }
-    log_apply(&buf[at + 4], len);
     at = at + 8 + len;
   }
-  free((rawptr)buf);
   if (at != size) {
-    println("chat.log: a record at byte {at} was cut short, dropping the last {size - at} bytes");
-    file_truncate(logfd, at);
+    println("{path}: a record at byte {at} was cut short, dropping the last {size - at} bytes");
+    file_truncate(fd, at);
   }
-  logend = at;
-  return true;
+  *good = at;
+  return buf;
 }
 
-fn log_write(body: ChatBuf*) {
+fn append(fd: int64, end: int64*, body: ChatBuf*) {
   var rec: ChatBuf;
   chat_put_u32(&rec, body->n);
   chat_put_bytes(&rec, body->p, body->n);
   chat_put_u32(&rec, fnv(body->p, body->n));
   var done: int64 = 0;
   while (done < rec.n) {
-    var w: int64 = file_write_at(logfd, &rec.p[done], rec.n - done, logend + done);
+    var w: int64 = file_write_at(fd, &rec.p[done], rec.n - done, *end + done);
     if (w <= 0) {
-      println("cannot write chat.log: error {-w}");
-      file_truncate(logfd, logend);
+      println("cannot write a record: error {-w}");
+      file_truncate(fd, *end);
       chat_buf_free(&rec);
       return;
     }
     done = done + w;
   }
-  logend = logend + rec.n;
-  file_sync_data(logfd);
+  *end = *end + rec.n;
+  file_sync_data(fd);
   chat_buf_free(&rec);
 }
 
-// ---- keys and the join code
+// ---- posts
+
+fn post_new(n: int64) -> Post* {
+  var p: Post* = (Post*)malloc((int64)sizeof(Post) + n);
+  memset((rawptr)p, 0, (int64)sizeof(Post));
+  p->user = -1;
+  p->n = n;
+  return p;
+}
+
+fn post_data(p: Post*) -> uint8* { return (uint8*)p + (int64)sizeof(Post); }
+
+// a post of the messages in b, which holds each as a length and the bytes
+fn post_of(b: ChatBuf*) -> Post* {
+  var p: Post* = post_new(b->n);
+  if (b->n > 0) { memcpy((rawptr)post_data(p), (rawptr)b->p, b->n); }
+  return p;
+}
+
+// adds the message in m to b, after its length
+fn add(b: ChatBuf*, m: ChatBuf*) {
+  chat_put_u16(b, m->n);
+  chat_put_bytes(b, m->p, m->n);
+}
+
+fn post_to(a: AlphActor*, core: int64, p: Post*) {
+  if (a->send((Word)(g_doors[core].pid), TAG_POST, (Word)((int64)p)) != ALPH_OK) {
+    println("the door on core {core} has no room: a post was dropped");
+    free((rawptr)p);
+  }
+}
+
+// the same messages to every door, for everyone signed in
+fn post_all(a: AlphActor*, b: ChatBuf*, tok_core: int64, tok_fd: int64, tok_turn: int64, token: int64) {
+  for k: int64 in 0..g_count {
+    var p: Post* = post_of(b);
+    p->all = 1;
+    p->tok_fd = -1;
+    if (k == tok_core) {
+      p->tok_fd = tok_fd;
+      p->tok_turn = tok_turn;
+      p->token = token;
+    }
+    post_to(a, k, p);
+  }
+}
+
+fn notice_to(a: AlphActor*, core: int64, fd: int64, turn: int64, token: int64, text: string) {
+  var m: ChatBuf;
+  var b: ChatBuf;
+  chat_put_u8(&m, (int64)S_NOTICE);
+  chat_put_u32(&m, token);
+  chat_put_str(&m, text);
+  add(&b, &m);
+  var p: Post* = post_of(&b);
+  p->fd = fd;
+  p->turn = turn;
+  post_to(a, core, p);
+  chat_buf_free(&m);
+  chat_buf_free(&b);
+}
+
+// ---- the doors
+
+fn conn_close(d: Door*, a: AlphActor*, fd: int64) {
+  var c: Conn* = &g_conns[fd];
+  if (c->open == 0) { return; }
+  g_poll[d->core].forget(fd);
+  if (c->user >= 0) {
+    a->send((Word)(g_hall_pid), TAG_GONE, (Word)(c->user));
+  }
+  chat_conn_close(&c->cc);
+  if (c->lasts != 0) { free((rawptr)c->lasts); }
+  c->lasts = (uint8*)0;
+  c->open = 0;
+  c->user = -1;
+  c->turn = c->turn + 1;
+}
+
+fn conn_flush(d: Door*, a: AlphActor*, fd: int64) {
+  var c: Conn* = &g_conns[fd];
+  if (c->open != 0 && c->cc.outb.n > 0 && !chat_conn_flush(&c->cc)) { conn_close(d, a, fd); }
+}
+
+fn send_plain(c: Conn*, p: uint8*, n: int64) {
+  var b: ChatBuf;
+  b.p = p;
+  b.n = n;
+  b.cap = n;
+  chat_conn_send(&c->cc, &b);
+}
+
+fn reply(c: Conn*, m: ChatBuf*) { chat_conn_send(&c->cc, m); }
+
+fn adopt(d: Door*, a: AlphActor*, fd: int64) {
+  if (fd < 0 || fd >= (int64)FDS) {
+    alph_close(fd);
+    return;
+  }
+  var c: Conn* = &g_conns[fd];
+  var turn: int64 = c->turn;
+  memset((rawptr)c, 0, (int64)sizeof(Conn));
+  chat_conn_start(&c->cc, fd, false, &g_server_sk[0], &g_server_pk[0]);
+  var now: int64 = now_ms();
+  c->cc.last_in = now;
+  c->open = 1;
+  c->turn = turn + 1;
+  c->user = -1;
+  c->born = now;
+  c->tokens = BURST;
+  c->refill = now;
+  if (g_poll[d->core].hear(fd, (Word)(ALPH_READ | ALPH_WRITE), d->pid, TAG_IO) != ALPH_OK) {
+    conn_close(d, a, fd);
+  }
+}
+
+fn accept_all(d: Door*, a: AlphActor*) {
+  for i: int32 in 0..256 {
+    var fd: int64 = alph_tcp_accept(d->listener);
+    if (fd < 0) { break; }
+    var to: int64 = d->next;
+    d->next = (d->next + 1) % g_count;
+    if (to == d->core || a->send((Word)(g_doors[to].pid), TAG_ADOPT, (Word)((int64)fd)) != ALPH_OK) { adopt(d, a, fd); }
+  }
+  g_poll[d->core].want(d->listener, ALPH_READ, d->pid, TAG_ACCEPT);
+}
+
+fn on_hello(d: Door*, a: AlphActor*, fd: int64, r: ChatRd*) {
+  var c: Conn* = &g_conns[fd];
+  var ver: int64 = chat_get_u8(r);
+  var name: string = chat_get_str(r);
+  var code: string = chat_get_str(r);
+  var count: int64 = chat_get_u16(r);
+  if (r->bad || c->asked != 0) {
+    conn_close(d, a, fd);
+    return;
+  }
+  c->asked = 1;
+  // what remains is the channels and their ids, kept for when it is signed in
+  var rest: int64 = r->n - r->at;
+  if (ver == (int64)CHAT_VERSION && rest > 0) {
+    c->lasts = (uint8*)malloc(rest);
+    memcpy((rawptr)c->lasts, (rawptr)&r->p[r->at], rest);
+    c->nlasts = count;
+  }
+  var l: Login* = (Login*)malloc((int64)sizeof(Login));
+  memset((rawptr)l, 0, (int64)sizeof(Login));
+  l->core = d->core;
+  l->fd = fd;
+  l->turn = c->turn;
+  memcpy((rawptr)&l->key[0], (rawptr)&c->cc.peer[0], 32);
+  copy_in(&l->name[0], &l->nlen, 24, name);
+  copy_in(&l->code[0], &l->clen, 64, code);
+  if (ver != (int64)CHAT_VERSION) { l->clen = -1; }
+  if (a->send((Word)(g_hall_pid), TAG_LOGIN, (Word)((int64)l)) != ALPH_OK) {
+    free((rawptr)l);
+    conn_close(d, a, fd);
+  }
+}
+
+// asks every room for what this connection has not seen
+fn ask_rooms(d: Door*, a: AlphActor*, fd: int64) {
+  var c: Conn* = &g_conns[fd];
+  var n: int64 = opened_rooms();
+  for i: int64 in 0..n {
+    var last: int64 = 0;
+    if (c->lasts != 0) {
+      var r: ChatRd = chat_rd(c->lasts, 1 << 30);
+      for k: int64 in 0..c->nlasts {
+        var ch: string = chat_get_str(&r);
+        var id: int64 = chat_get_u64(&r);
+        if (ch == room_name(i)) { last = id; }
+      }
+    }
+    var q: Ask* = (Ask*)malloc((int64)sizeof(Ask));
+    q->core = d->core;
+    q->fd = fd;
+    q->turn = c->turn;
+    q->last = last;
+    q->count = 0;
+    if (a->send((Word)(g_room_pid[i]), TAG_SYNC, (Word)((int64)q)) != ALPH_OK) { free((rawptr)q); }
+  }
+  if (c->lasts != 0) { free((rawptr)c->lasts); }
+  c->lasts = (uint8*)0;
+}
+
+fn on_send(d: Door*, a: AlphActor*, fd: int64, r: ChatRd*) {
+  var c: Conn* = &g_conns[fd];
+  var token: int64 = chat_get_u32(r);
+  var chan: string = chat_get_str(r);
+  var text: string = chat_get_text(r);
+  if (r->bad) {
+    conn_close(d, a, fd);
+    return;
+  }
+  var room: int64 = find_room(chan);
+  if (room < 0) {
+    notice_to(a, d->core, fd, c->turn, token, "There is no channel #{chan}.");
+    return;
+  }
+  var now: int64 = now_ms();
+  var gain: int64 = (now - c->refill) / REFILL_MS;
+  if (gain > 0) {
+    c->tokens = c->tokens + gain;
+    if (c->tokens > BURST) { c->tokens = BURST; }
+    c->refill = c->refill + gain * REFILL_MS;
+  }
+  if (c->tokens <= 0) {
+    notice_to(a, d->core, fd, c->turn, token, "Too many messages at once. Wait a moment and send again.");
+    return;
+  }
+  c->tokens = c->tokens - 1;
+  var s: Say* = (Say*)malloc((int64)sizeof(Say) + (int64)text.length);
+  s->core = d->core;
+  s->fd = fd;
+  s->turn = c->turn;
+  s->token = token;
+  memcpy((rawptr)&s->author[0], (rawptr)&c->name[0], c->nlen);
+  s->alen = c->nlen;
+  s->tlen = (int64)text.length;
+  if (s->tlen > 0) { memcpy((rawptr)((uint8*)s + (int64)sizeof(Say)), (rawptr)text.chars, s->tlen); }
+  if (a->send((Word)(g_room_pid[room]), TAG_SAY, (Word)((int64)s)) != ALPH_OK) {
+    free((rawptr)s);
+    notice_to(a, d->core, fd, c->turn, token, "The server is busy. Send it again.");
+  }
+}
+
+fn on_create(d: Door*, a: AlphActor*, fd: int64, r: ChatRd*) {
+  var name: string = chat_get_str(r);
+  if (r->bad) {
+    conn_close(d, a, fd);
+    return;
+  }
+  var q: Create* = (Create*)malloc((int64)sizeof(Create));
+  q->core = d->core;
+  q->fd = fd;
+  q->turn = g_conns[fd].turn;
+  copy_in(&q->name[0], &q->nlen, 32, name);
+  if (a->send((Word)(g_hall_pid), TAG_CREATE, (Word)((int64)q)) != ALPH_OK) { free((rawptr)q); }
+}
+
+fn on_history(d: Door*, a: AlphActor*, fd: int64, r: ChatRd*) {
+  var chan: string = chat_get_str(r);
+  var before: int64 = chat_get_u64(r);
+  var count: int64 = chat_get_u16(r);
+  if (r->bad) {
+    conn_close(d, a, fd);
+    return;
+  }
+  var room: int64 = find_room(chan);
+  if (room < 0) { return; }
+  var q: Ask* = (Ask*)malloc((int64)sizeof(Ask));
+  q->core = d->core;
+  q->fd = fd;
+  q->turn = g_conns[fd].turn;
+  q->last = before;
+  q->count = count;
+  if (a->send((Word)(g_room_pid[room]), TAG_HISTORY, (Word)((int64)q)) != ALPH_OK) { free((rawptr)q); }
+}
+
+fn on_message(d: Door*, a: AlphActor*, fd: int64, r: ChatRd*) {
+  var c: Conn* = &g_conns[fd];
+  var kind: int64 = chat_get_u8(r);
+  if (kind == (int64)C_HELLO) {
+    on_hello(d, a, fd, r);
+    return;
+  }
+  if (c->user < 0) {
+    if (c->asked == 0) { conn_close(d, a, fd); }
+    return;
+  }
+  if (kind == (int64)C_SEND) { on_send(d, a, fd, r); }
+  else if (kind == (int64)C_CREATE) { on_create(d, a, fd, r); }
+  else if (kind == (int64)C_HISTORY) { on_history(d, a, fd, r); }
+  else if (kind == (int64)C_PING) {
+    var m: ChatBuf;
+    chat_put_u8(&m, (int64)S_PONG);
+    reply(c, &m);
+    chat_buf_free(&m);
+  } else {
+    conn_close(d, a, fd);
+  }
+}
+
+fn read_conn(d: Door*, a: AlphActor*, fd: int64) {
+  var c: Conn* = &g_conns[fd];
+  var got: int32 = chat_conn_drain(&c->cc, now_ms());
+  if (got == 0) {
+    conn_close(d, a, fd);
+    return;
+  }
+  var turn: int64 = c->turn;
+  while (c->open != 0 && c->turn == turn) {
+    var r: ChatRd = chat_conn_next(&c->cc);
+    if (r.bad) { break; }
+    on_message(d, a, fd, &r);
+  }
+  if (c->open != 0 && c->turn == turn && c->cc.state == CHAT_CONN_DEAD) {
+    conn_close(d, a, fd);
+    return;
+  }
+  if (c->open != 0 && c->turn == turn && got == 2) {
+    // an edge-triggered poll says nothing of what is left: ask itself to read on
+    a->send((Word)(a->pid), TAG_MORE, (Word)((int64)fd));
+  }
+  conn_flush(d, a, fd);
+}
+
+fn deliver(d: Door*, a: AlphActor*, p: Post*) {
+  var data: uint8* = post_data(p);
+  if (p->all != 0) {
+    for fd: int64 in 0..(int64)FDS {
+      var c: Conn* = &g_conns[fd];
+      if (c->open == 0 || c->user < 0 || !owned(d, fd)) { continue; }
+      var at: int64 = 0;
+      while (at + 2 <= p->n) {
+        var n: int64 = (int64)data[at] | ((int64)data[at + 1] << 8);
+        var m: uint8* = &data[at + 2];
+        if (fd == p->tok_fd && c->turn == p->tok_turn && n > CHAT_TOKEN_AT + 4 && m[0] == (uint8)S_MSG) {
+          // the sender learns its token, so it can stop showing the line as unsent
+          var mine: uint8* = (uint8*)malloc(n);
+          memcpy((rawptr)mine, (rawptr)m, n);
+          for k: int64 in 0..4 { mine[CHAT_TOKEN_AT + k] = (uint8)((p->token >> (k * 8)) & 255); }
+          send_plain(c, mine, n);
+          free((rawptr)mine);
+        } else {
+          send_plain(c, m, n);
+        }
+        at = at + 2 + n;
+      }
+      conn_flush(d, a, fd);
+    }
+    free((rawptr)p);
+    return;
+  }
+  var fd: int64 = p->fd;
+  if (fd < 0 || fd >= (int64)FDS) {
+    free((rawptr)p);
+    return;
+  }
+  var c: Conn* = &g_conns[fd];
+  if (c->open == 0 || c->turn != p->turn) {
+    // the connection closed meanwhile. one the hall signed in must still be counted out.
+    if (p->user >= 0) { a->send((Word)(g_hall_pid), TAG_GONE, (Word)(p->user)); }
+    free((rawptr)p);
+    return;
+  }
+  var at: int64 = 0;
+  while (at + 2 <= p->n) {
+    var n: int64 = (int64)data[at] | ((int64)data[at + 1] << 8);
+    send_plain(c, &data[at + 2], n);
+    at = at + 2 + n;
+  }
+  if (p->user >= 0) {
+    c->user = p->user;
+    copy_in(&c->name[0], &c->nlen, 24, view(&p->name[0], p->nlen));
+    ask_rooms(d, a, fd);
+  }
+  conn_flush(d, a, fd);
+  if (p->close != 0) { conn_close(d, a, fd); }
+  free((rawptr)p);
+}
+
+fn tick(d: Door*, a: AlphActor*) {
+  var now: int64 = now_ms();
+  for fd: int64 in 0..(int64)FDS {
+    var c: Conn* = &g_conns[fd];
+    if (c->open == 0 || c->cc.fd != fd || !owned(d, fd)) { continue; }
+    if (c->cc.state == CHAT_CONN_SHAKE && now - c->born > SHAKE_MS) {
+      conn_close(d, a, fd);
+    } else if (now - c->cc.last_in > IDLE_MS) {
+      conn_close(d, a, fd);
+    }
+  }
+  g_wheel.after(TICK_MS, a->pid, TAG_TICK, 0);
+}
+
+// a door holds the connections it adopted: the ones its poll hears
+fn owned(d: Door*, fd: int64) -> bool {
+  var p: AlphPoll* = &g_poll[d->core];
+  return fd < (int64)p->born && p->ears[fd].fd == fd && p->ears[fd].to == d->pid;
+}
+
+fn door(a: AlphActor*, m: AlphMsg*) -> Word {
+  var d: Door* = (Door*)a->state;
+  if (m->tag == TAG_IO || m->tag == TAG_MORE) {
+    var fd: int64 = (int64)m->arg;
+    if (fd >= 0 && fd < (int64)FDS && g_conns[fd].open != 0) {
+      var ready: int64 = m->ref;
+      if (m->tag == TAG_MORE) { ready = ALPH_READ; }
+      if ((Word)(ready & ALPH_WRITE) != 0) { conn_flush(d, a, fd); }
+      if ((Word)(ready & (ALPH_READ | ALPH_ERROR)) != 0 && g_conns[fd].open != 0) { read_conn(d, a, fd); }
+    }
+  } else if (m->tag == TAG_POST) {
+    deliver(d, a, (Post*)m->arg);
+  } else if (m->tag == TAG_ADOPT) {
+    adopt(d, a, (int64)m->arg);
+  } else if (m->tag == TAG_ACCEPT) {
+    accept_all(d, a);
+  } else if (m->tag == TAG_TICK) {
+    tick(d, a);
+  }
+  return 0;
+}
+
+// ---- the hall
+
+fn user_name(u: int64) -> string { return view(&g_hall.users[u].name[0], g_hall.users[u].nlen); }
+
+fn lower(c: int32) -> int32 {
+  if (c >= 65 && c <= 90) { return c + 32; }
+  return c;
+}
+
+fn same_name(x: string, y: string) -> bool {
+  if (x.length != y.length) { return false; }
+  for i: int64 in 0..(int64)x.length {
+    if (lower((int32)(uint8)x.chars[i]) != lower((int32)(uint8)y.chars[i])) { return false; }
+  }
+  return true;
+}
+
+fn add_user(h: Hall*, key: uint8*, name: string) -> int64 {
+  if (h->nusers >= 4096) { return -1; }
+  h->users = (User*)grow((rawptr)h->users, h->nusers, &h->cap, (int64)sizeof(User));
+  var u: User* = &h->users[h->nusers];
+  memset((rawptr)u, 0, (int64)sizeof(User));
+  memcpy((rawptr)&u->key[0], (rawptr)key, 32);
+  copy_in(&u->name[0], &u->nlen, CHAT_NAME_MAX, name);
+  h->nusers = h->nusers + 1;
+  return h->nusers - 1;
+}
+
+// a channel the hall knows: its name goes in first, then the count that shows it
+fn open_room(name: string) -> int64 {
+  var i: int64 = opened_rooms();
+  if (i >= ROOMS) { return -1; }
+  copy_in(&g_room_name[i * 32], &g_room_nlen[i], CHAT_CHANNEL_MAX, name);
+  alph_atomic_store_sc(&g_open, i + 1);
+  return i;
+}
+
+fn in_dir(name: string, out: uint8*) -> string {
+  var p: string = "{dir()}/{name}";
+  memcpy((rawptr)out, (rawptr)p.chars, (int64)p.length);
+  out[p.length] = (uint8)0;
+  return view(out, (int64)p.length);
+}
+
+// reads the users and channels back from their files. the count of who is
+// connected stays: the doors still hold those connections.
+fn hall_load(h: Hall*) {
+  h->nusers = 0;
+  var pb: uint8[1100];
+  var path: string = in_dir("users.log", &pb[0]);
+  h->ufd = file_open(path, FILE_READ | FILE_WRITE | FILE_CREATE);
+  var buf: uint8* = load_file(h->ufd, path, &h->uend);
+  var at: int64 = 0;
+  while (at < h->uend) {
+    var len: int64 = le32(&buf[at]);
+    var r: ChatRd = chat_rd(&buf[at + 4], len);
+    if (chat_get_u8(&r) == REC_USER) {
+      var key: uint8[32];
+      chat_get_raw(&r, &key[0], 32);
+      var name: string = chat_get_str(&r);
+      if (!r.bad) { add_user(h, &key[0], name); }
+    }
+    at = at + 8 + len;
+  }
+  free((rawptr)buf);
+  path = in_dir("channels.log", &pb[0]);
+  h->cfd = file_open(path, FILE_READ | FILE_WRITE | FILE_CREATE);
+  buf = load_file(h->cfd, path, &h->cend);
+  at = 0;
+  while (at < h->cend) {
+    var len: int64 = le32(&buf[at]);
+    var r: ChatRd = chat_rd(&buf[at + 4], len);
+    if (chat_get_u8(&r) == REC_CHANNEL) {
+      var name: string = chat_get_str(&r);
+      if (!r.bad && find_room(name) < 0) { open_room(name); }
+    }
+    at = at + 8 + len;
+  }
+  free((rawptr)buf);
+}
+
+fn hall_reset(state: rawptr) {
+  var h: Hall* = (Hall*)state;
+  println("the hall crashed and starts again from its files");
+  if (h->ufd >= 0) { file_close(h->ufd); }
+  if (h->cfd >= 0) { file_close(h->cfd); }
+  // the old user table may be what broke: it is left, not freed
+  h->users = (User*)0;
+  h->cap = 0;
+  hall_load(h);
+}
+
+fn presence_msg(b: ChatBuf*, u: int64, on: bool) {
+  var m: ChatBuf;
+  chat_put_u8(&m, (int64)S_PRESENCE);
+  chat_put_str(&m, user_name(u));
+  if (on) { chat_put_u8(&m, 1); } else { chat_put_u8(&m, 0); }
+  add(b, &m);
+  chat_buf_free(&m);
+}
+
+fn refuse(a: AlphActor*, l: Login*, reason: string) {
+  var m: ChatBuf;
+  var b: ChatBuf;
+  chat_put_u8(&m, (int64)S_REFUSE);
+  chat_put_str(&m, reason);
+  add(&b, &m);
+  var p: Post* = post_of(&b);
+  p->fd = l->fd;
+  p->turn = l->turn;
+  p->close = 1;
+  post_to(a, l->core, p);
+  chat_buf_free(&m);
+  chat_buf_free(&b);
+}
+
+fn hall_login(a: AlphActor*, h: Hall*, l: Login*) {
+  var name: string = view(&l->name[0], l->nlen);
+  var code: string = view(&l->code[0], l->clen);
+  if (l->clen < 0) {
+    refuse(a, l, "This app and the server speak different versions. Update the app.");
+    return;
+  }
+  var u: int64 = -1;
+  for i: int64 in 0..h->nusers {
+    if (chat_same(&h->users[i].key[0], &l->key[0], 32)) { u = i; }
+  }
+  if (u < 0) {
+    if (code != view(&g_join[0], g_join_len)) {
+      refuse(a, l, "The join code in this invite is not the server's. Ask for a new invite.");
+      return;
+    }
+    if (!chat_name_ok(name)) {
+      refuse(a, l, "A name is 1 to 20 letters, digits, dots, dashes or underscores.");
+      return;
+    }
+    for i: int64 in 0..h->nusers {
+      if (same_name(user_name(i), name)) {
+        refuse(a, l, "Someone on this server already has the name {name}.");
+        return;
+      }
+    }
+    u = add_user(h, &l->key[0], name);
+    if (u < 0) {
+      refuse(a, l, "This server has no room for more people.");
+      return;
+    }
+    var rec: ChatBuf;
+    chat_put_u8(&rec, REC_USER);
+    chat_put_bytes(&rec, &l->key[0], 32);
+    chat_put_str(&rec, name);
+    append(h->ufd, &h->uend, &rec);
+    chat_buf_free(&rec);
+    println("new user {name}");
+  }
+  h->online[u] = h->online[u] + 1;
+  var b: ChatBuf;
+  var m: ChatBuf;
+  chat_put_u8(&m, (int64)S_WELCOME);
+  chat_put_str(&m, user_name(u));
+  var n: int64 = opened_rooms();
+  chat_put_u16(&m, n);
+  for i: int64 in 0..n { chat_put_str(&m, room_name(i)); }
+  add(&b, &m);
+  chat_buf_free(&m);
+  for i: int64 in 0..h->nusers {
+    if (h->online[i] > 0) { presence_msg(&b, i, true); }
+  }
+  var p: Post* = post_of(&b);
+  p->fd = l->fd;
+  p->turn = l->turn;
+  p->user = u;
+  copy_in(&p->name[0], &p->nlen, 24, user_name(u));
+  post_to(a, l->core, p);
+  chat_buf_free(&b);
+  if (h->online[u] == 1) {
+    var all: ChatBuf;
+    presence_msg(&all, u, true);
+    post_all(a, &all, -1, -1, 0, 0);
+    chat_buf_free(&all);
+  }
+  println("{user_name(u)} connected");
+}
+
+fn hall_gone(a: AlphActor*, h: Hall*, u: int64) {
+  if (u < 0 || u >= h->nusers || h->online[u] <= 0) { return; }
+  h->online[u] = h->online[u] - 1;
+  println("{user_name(u)} left");
+  if (h->online[u] == 0) {
+    var all: ChatBuf;
+    presence_msg(&all, u, false);
+    post_all(a, &all, -1, -1, 0, 0);
+    chat_buf_free(&all);
+  }
+}
+
+fn hall_create(a: AlphActor*, h: Hall*, q: Create*) {
+  var name: string = view(&q->name[0], q->nlen);
+  if (!chat_channel_ok(name)) {
+    notice_to(a, q->core, q->fd, q->turn, 0, "A channel name is 1 to 24 lower-case letters, digits, dashes or underscores.");
+    return;
+  }
+  if (find_room(name) >= 0) {
+    notice_to(a, q->core, q->fd, q->turn, 0, "#{name} is already there.");
+    return;
+  }
+  if (opened_rooms() >= ROOMS) {
+    notice_to(a, q->core, q->fd, q->turn, 0, "The server holds {ROOMS} channels at most.");
+    return;
+  }
+  var rec: ChatBuf;
+  chat_put_u8(&rec, REC_CHANNEL);
+  chat_put_str(&rec, name);
+  append(h->cfd, &h->cend, &rec);
+  chat_buf_free(&rec);
+  open_room(name);
+  var b: ChatBuf;
+  var m: ChatBuf;
+  chat_put_u8(&m, (int64)S_CHANNEL);
+  chat_put_str(&m, name);
+  add(&b, &m);
+  post_all(a, &b, -1, -1, 0, 0);
+  chat_buf_free(&m);
+  chat_buf_free(&b);
+  println("#{name} was made");
+}
+
+fn hall(a: AlphActor*, m: AlphMsg*) -> Word {
+  var h: Hall* = (Hall*)a->state;
+  if (m->tag == TAG_LOGIN) {
+    var l: Login* = (Login*)m->arg;
+    hall_login(a, h, l);
+    free((rawptr)l);
+  } else if (m->tag == TAG_GONE) {
+    hall_gone(a, h, m->arg);
+  } else if (m->tag == TAG_CREATE) {
+    var q: Create* = (Create*)m->arg;
+    hall_create(a, h, q);
+    free((rawptr)q);
+  }
+  return 0;
+}
+
+// ---- the rooms
+
+fn line_author(l: Line*) -> string { return view((uint8*)l + (int64)sizeof(Line), l->alen); }
+fn line_text(l: Line*) -> string { return view((uint8*)l + (int64)sizeof(Line) + l->alen, l->tlen); }
+
+fn add_line(r: RoomState*, id: int64, time: int64, author: string, text: string) -> Line* {
+  var al: int64 = (int64)author.length;
+  var tl: int64 = (int64)text.length;
+  var l: Line* = (Line*)malloc((int64)sizeof(Line) + al + tl);
+  if (l == 0) { return l; }
+  l->id = id;
+  l->time = time;
+  l->alen = al;
+  l->tlen = tl;
+  var tail: uint8* = (uint8*)l + (int64)sizeof(Line);
+  if (al > 0) { memcpy((rawptr)tail, (rawptr)author.chars, al); }
+  if (tl > 0) { memcpy((rawptr)&tail[al], (rawptr)text.chars, tl); }
+  r->lines = (Line**)grow((rawptr)r->lines, r->n, &r->cap, 8);
+  r->lines[r->n] = l;
+  r->n = r->n + 1;
+  if (id >= r->next_id) { r->next_id = id + 1; }
+  return l;
+}
+
+// a room opens its file the first time it has something to do
+fn room_open(r: RoomState*) {
+  if (r->opened != 0) { return; }
+  r->opened = 1;
+  r->n = 0;
+  r->cap = 0;
+  r->lines = (Line**)0;
+  r->next_id = 1;
+  var pb: uint8[1100];
+  var path: string = in_dir("rooms/{room_name(r->idx)}.log", &pb[0]);
+  r->fd = file_open(path, FILE_READ | FILE_WRITE | FILE_CREATE);
+  if (r->fd < 0) {
+    println("cannot open {path}: error {-r->fd}");
+    return;
+  }
+  var buf: uint8* = load_file(r->fd, path, &r->end);
+  var at: int64 = 0;
+  while (at < r->end) {
+    var len: int64 = le32(&buf[at]);
+    var rd: ChatRd = chat_rd(&buf[at + 4], len);
+    if (chat_get_u8(&rd) == REC_MSG) {
+      var id: int64 = chat_get_u64(&rd);
+      var time: int64 = chat_get_u64(&rd);
+      var author: string = chat_get_str(&rd);
+      var text: string = chat_get_text(&rd);
+      if (!rd.bad) { add_line(r, id, time, author, text); }
+    }
+    at = at + 8 + len;
+  }
+  free((rawptr)buf);
+}
+
+fn room_reset(state: rawptr) {
+  var r: RoomState* = (RoomState*)state;
+  println("#{room_name(r->idx)} crashed and starts again from its file");
+  if (r->opened != 0 && r->fd >= 0) { file_close(r->fd); }
+  // the lines it held may be what broke: they are left, not freed, and read again
+  r->opened = 0;
+}
+
+fn line_msg(b: ChatBuf*, r: RoomState*, l: Line*, flags: int64) {
+  var m: ChatBuf;
+  chat_put_u8(&m, (int64)S_MSG);
+  chat_put_u64(&m, l->id);
+  chat_put_u64(&m, l->time);
+  chat_put_u32(&m, 0);
+  chat_put_u8(&m, flags);
+  chat_put_str(&m, room_name(r->idx));
+  chat_put_str(&m, line_author(l));
+  chat_put_text(&m, line_text(l));
+  add(b, &m);
+  chat_buf_free(&m);
+}
+
+fn clean_text(text: string, buf: uint8*) -> int64 {
+  var a: int64 = 0;
+  var z: int64 = (int64)text.length;
+  while (a < z && (int32)(uint8)text.chars[a] <= 32) { a = a + 1; }
+  while (z > a && (int32)(uint8)text.chars[z - 1] <= 32) { z = z - 1; }
+  for i: int64 in a..z {
+    var c: uint8 = text.chars[i];
+    if (c < (uint8)32 || c == (uint8)127) { c = (uint8)32; }
+    buf[i - a] = c;
+  }
+  return z - a;
+}
+
+fn room_say(a: AlphActor*, r: RoomState*, s: Say*) {
+  var raw: string = view((uint8*)s + (int64)sizeof(Say), s->tlen);
+  var buf: uint8[4000];
+  var n: int64 = clean_text(raw, &buf[0]);
+  if (n == 0) {
+    notice_to(a, s->core, s->fd, s->turn, s->token, "");
+    return;
+  }
+  var text: string = view(&buf[0], n);
+  if (g_test_crash && text == "/crash") {
+    // only with --test-crash: the room fails here, and alph starts it again
+    var zero: int64 = 0;
+    r->next_id = r->next_id / zero;
+  }
+  var author: string = view(&s->author[0], s->alen);
+  var l: Line* = add_line(r, r->next_id, time_unix_ms(), author, text);
+  if (l == 0) { return; }
+  var rec: ChatBuf;
+  chat_put_u8(&rec, REC_MSG);
+  chat_put_u64(&rec, l->id);
+  chat_put_u64(&rec, l->time);
+  chat_put_str(&rec, author);
+  chat_put_text(&rec, text);
+  append(r->fd, &r->end, &rec);
+  chat_buf_free(&rec);
+  var b: ChatBuf;
+  line_msg(&b, r, l, 0);
+  post_all(a, &b, s->core, s->fd, s->turn, s->token);
+  chat_buf_free(&b);
+}
+
+// index of the first line whose id is above id
+fn first_after(r: RoomState*, id: int64) -> int64 {
+  var lo: int64 = 0;
+  var hi: int64 = r->n;
+  while (lo < hi) {
+    var mid: int64 = (lo + hi) / 2;
+    if (r->lines[mid]->id <= id) { lo = mid + 1; } else { hi = mid; }
+  }
+  return lo;
+}
+
+fn synced(b: ChatBuf*, r: RoomState*, more: bool, mode: int64) {
+  var m: ChatBuf;
+  chat_put_u8(&m, (int64)S_SYNCED);
+  chat_put_str(&m, room_name(r->idx));
+  if (more) { chat_put_u8(&m, 1); } else { chat_put_u8(&m, 0); }
+  chat_put_u8(&m, mode);
+  add(b, &m);
+  chat_buf_free(&m);
+}
+
+fn room_sync(a: AlphActor*, r: RoomState*, q: Ask*) {
+  var last: int64 = q->last;
+  if (last < 0) { last = 0; }
+  var k: int64 = first_after(r, last);
+  var mode: int64 = 0;
+  if (last == 0 || r->n - k > g_sync_max) { mode = 1; }
+  if (r->n - k > g_sync_max) { k = r->n - g_sync_max; }
+  var b: ChatBuf;
+  for i: int64 in k..r->n { line_msg(&b, r, r->lines[i], (int64)CHAT_MSG_OLD); }
+  synced(&b, r, k > 0, mode);
+  var p: Post* = post_of(&b);
+  p->fd = q->fd;
+  p->turn = q->turn;
+  post_to(a, q->core, p);
+  chat_buf_free(&b);
+}
+
+fn room_history(a: AlphActor*, r: RoomState*, q: Ask*) {
+  var count: int64 = q->count;
+  if (count > (int64)CHAT_HISTORY_MAX) { count = (int64)CHAT_HISTORY_MAX; }
+  var k: int64 = first_after(r, q->last - 1);
+  var start: int64 = k - count;
+  if (start < 0) { start = 0; }
+  var b: ChatBuf;
+  for i: int64 in start..k { line_msg(&b, r, r->lines[i], (int64)CHAT_MSG_OLD); }
+  synced(&b, r, start > 0, 2);
+  var p: Post* = post_of(&b);
+  p->fd = q->fd;
+  p->turn = q->turn;
+  post_to(a, q->core, p);
+  chat_buf_free(&b);
+}
+
+fn room(a: AlphActor*, m: AlphMsg*) -> Word {
+  var r: RoomState* = (RoomState*)a->state;
+  if (r->idx >= opened_rooms()) {
+    if (m->arg != 0) { free((rawptr)m->arg); }
+    return 0;
+  }
+  room_open(r);
+  if (m->tag == TAG_SAY) {
+    var s: Say* = (Say*)m->arg;
+    room_say(a, r, s);
+    free((rawptr)s);
+  } else if (m->tag == TAG_SYNC) {
+    var q: Ask* = (Ask*)m->arg;
+    room_sync(a, r, q);
+    free((rawptr)q);
+  } else if (m->tag == TAG_HISTORY) {
+    var q: Ask* = (Ask*)m->arg;
+    room_history(a, r, q);
+    free((rawptr)q);
+  }
+  return 0;
+}
+
+// ---- keys, the join code and the record
 
 fn read_small(path: string, buf: uint8*, cap: int64) -> int64 {
   var fd: int64 = file_open(path, FILE_READ);
@@ -312,375 +1192,163 @@ fn write_small(path: string, buf: uint8*, n: int64) -> bool {
   return file_rename(tmp, path) >= 0;
 }
 
-fn load_keys(dir: string, new_code: bool) -> bool {
-  var kp: string = "{dir}/server.key";
-  if (read_small(kp, &server_sk[0], 32) != 32) {
-    chat_keypair(&server_sk[0], &server_pk[0]);
-    if (!write_small(kp, &server_sk[0], 32)) {
+fn load_keys(new_code: bool) -> bool {
+  var kp: string = "{dir()}/server.key";
+  if (read_small(kp, &g_server_sk[0], 32) != 32) {
+    chat_keypair(&g_server_sk[0], &g_server_pk[0]);
+    if (!write_small(kp, &g_server_sk[0], 32)) {
       println("cannot write {kp}");
       return false;
     }
     println("made a new server key in {kp}");
   }
-  chat_public_of(&server_pk[0], &server_sk[0]);
-  var cp: string = "{dir}/join.code";
+  chat_public_of(&g_server_pk[0], &g_server_sk[0]);
+  var cp: string = "{dir()}/join.code";
   var n: int64 = -1;
-  if (!new_code) { n = read_small(cp, &join_code[0], 64); }
-  while (n > 0 && (join_code[n - 1] == (uint8)10 || join_code[n - 1] == (uint8)13 || join_code[n - 1] == (uint8)32)) { n = n - 1; }
+  if (!new_code) { n = read_small(cp, &g_join[0], 64); }
+  while (n > 0 && (g_join[n - 1] == (uint8)10 || g_join[n - 1] == (uint8)13 || g_join[n - 1] == (uint8)32)) { n = n - 1; }
   if (n <= 0) {
     var raw: uint8[8];
     chat_random(&raw[0], 8);
-    chat_hex(&join_code[0], &raw[0], 8);
+    chat_hex(&g_join[0], &raw[0], 8);
     n = 16;
-    join_code[16] = (uint8)10;
-    if (!write_small(cp, &join_code[0], 17)) {
+    g_join[16] = (uint8)10;
+    if (!write_small(cp, &g_join[0], 17)) {
       println("cannot write {cp}");
       return false;
     }
     println("made a new join code in {cp}");
   }
-  join_len = n;
+  g_join_len = n;
   return true;
 }
 
-fn print_invite(host: string, port: int32) {
+fn print_invite(host: string, port: int64) {
   var hex: uint8[64];
-  chat_hex(&hex[0], &server_pk[0], 32);
-  var code: string = view(&join_code[0], join_len);
+  chat_hex(&hex[0], &g_server_pk[0], 32);
   var key: string = view(&hex[0], 64);
+  var code: string = view(&g_join[0], g_join_len);
   println("{host}:{port}/{key}/{code}");
 }
 
-// ---- talking to clients
-
-fn begin(kind: int32) {
-  out.n = 0;
-  chat_put_u8(&out, (int64)kind);
-}
-
-fn send_to(cl: Client*) {
-  chat_conn_send(&cl->conn, &out);
-}
-
-fn ready(cl: Client*) -> bool {
-  return !cl->dead && cl->user >= 0 && cl->conn.state == CHAT_CONN_OPEN;
-}
-
-fn send_all(skip: Client*) {
-  for i: int64 in 0..nclients {
-    var cl: Client* = clients[i];
-    if (cl != skip && ready(cl)) { send_to(cl); }
+fn show_record() -> int32 {
+  var pb: uint8[1100];
+  in_dir("record", &pb[0]);
+  var len: Word = 0;
+  var mem: uint8* = alph_record_file((cstring)&pb[0], 0, &len);
+  if (mem == 0 || len == 0) {
+    println("no record in {dir()}");
+    return 1;
   }
+  var n: int64 = alph_records_open(&g_records[0], (Word)CORES, mem, len);
+  println("the last messages each core ran, oldest first. tags: 1 socket, 2 accept, 3 adopt, 4 read on, 5 tick, 6 post, 10 login, 11 gone, 12 new channel, 20 line, 21 sync, 22 history");
+  alph_record_show(&g_records[0], (Word)n, 40);
+  return 0;
 }
 
-fn refuse(cl: Client*, reason: string) {
-  begin(S_REFUSE);
-  chat_put_str(&out, reason);
-  send_to(cl);
-  chat_conn_flush(&cl->conn);
-  cl->dead = true;
-}
-
-fn notice(cl: Client*, token: int64, text: string) {
-  begin(S_NOTICE);
-  chat_put_u32(&out, token);
-  chat_put_str(&out, text);
-  send_to(cl);
-}
-
-fn put_msg(m: Msg*, token: int64, flags: int32) {
-  begin(S_MSG);
-  chat_put_u64(&out, m->id);
-  chat_put_u64(&out, m->time);
-  chat_put_u32(&out, token);
-  chat_put_u8(&out, (int64)flags);
-  chat_put_str(&out, chan_name(m->chan));
-  chat_put_str(&out, view(m->author, m->alen));
-  chat_put_text(&out, view(m->text, m->tlen));
-}
-
-fn synced(cl: Client*, c: int64, more: bool, mode: int64) {
-  begin(S_SYNCED);
-  chat_put_str(&out, chan_name(c));
-  if (more) { chat_put_u8(&out, 1); } else { chat_put_u8(&out, 0); }
-  chat_put_u8(&out, mode);
-  send_to(cl);
-}
-
-fn presence(u: int64, online: bool, only: Client*) {
-  begin(S_PRESENCE);
-  chat_put_str(&out, user_name(u));
-  if (online) { chat_put_u8(&out, 1); } else { chat_put_u8(&out, 0); }
-  if (only != 0) { send_to(only); } else { send_all((Client*)0); }
-}
-
-fn on_hello(cl: Client*, r: ChatRd*, now: int64) {
-  var ver: int64 = chat_get_u8(r);
-  var name: string = chat_get_str(r);
-  var code: string = chat_get_str(r);
-  var last: int64 = chat_get_u64(r);
-  if (r->bad || cl->user >= 0) { cl->dead = true; return; }
-  if (ver != (int64)CHAT_VERSION) {
-    refuse(cl, "This app and the server speak different versions. Update the app.");
+fn start_record() {
+  var pb: uint8[1100];
+  in_dir("record", &pb[0]);
+  var len: Word = 0;
+  var mem: uint8* = alph_record_file((cstring)&pb[0], (Word)RECORD_BYTES, &len);
+  if (mem == 0) {
+    println("no record: cannot open {dir()}/record");
     return;
   }
-  var u: int64 = find_user_key(&cl->conn.peer[0]);
-  if (u < 0) {
-    if (code != view(&join_code[0], join_len)) {
-      refuse(cl, "The join code in this invite is not the server's. Ask for a new invite.");
-      return;
+  if (alph_records_init(&g_records[0], (Word)g_count, mem, len) == 0) { return; }
+  var per_ms: Word = alph_record_per_ms();
+  for i: int64 in 0..g_count {
+    g_records[i].timed(&alph_record_stamp, per_ms);
+    g_records[i].on(&g_core[i].node);
+  }
+  var stamp: Word = alph_record_stamp();
+  var ns: Word = (Word)time_unix_ns();
+  for i: int64 in 0..g_count { g_records[i].at(stamp, ns); }
+}
+
+fn cpus() -> int64 {
+  var mask: uint8[128];
+  var n: int64 = 0;
+  memset((rawptr)&mask[0], 0, 128);
+  if (syscall(ALPH_NR_SCHED_GETAFFINITY, 0, 128, (int64)&mask[0]) <= 0) { return 1; }
+  for i in 0..128 {
+    var bits: uint8 = mask[i];
+    while (bits != 0) {
+      n = n + (int64)(bits & 1);
+      bits = bits >> 1;
     }
-    if (!chat_name_ok(name)) {
-      refuse(cl, "A name is 1 to 20 letters, digits, dots, dashes or underscores.");
-      return;
-    }
-    if (find_user_name(name) >= 0) {
-      refuse(cl, "Someone on this server already has the name {name}.");
-      return;
-    }
-    u = add_user(&cl->conn.peer[0], name);
-    var rec: ChatBuf;
-    chat_put_u8(&rec, REC_USER);
-    chat_put_bytes(&rec, &cl->conn.peer[0], 32);
-    chat_put_str(&rec, name);
-    log_write(&rec);
-    chat_buf_free(&rec);
-    println("new user {name}");
   }
-  cl->user = u;
-  begin(S_WELCOME);
-  chat_put_str(&out, user_name(u));
-  chat_put_u16(&out, nchans);
-  for c: int64 in 0..nchans { chat_put_str(&out, chan_name(c)); }
-  send_to(cl);
-  for i: int64 in 0..nusers {
-    if (users[i].online > 0 && i != u) { presence(i, true, cl); }
-  }
-  users[u].online = users[u].online + 1;
-  if (users[u].online == 1) { presence(u, true, (Client*)0); } else { presence(u, true, cl); }
-  if (last < 0) { last = 0; }
-  for c: int64 in 0..nchans {
-    var ch: Chan* = &chans[c];
-    var k: int64 = first_after(ch, last);
-    var mode: int64 = 0;
-    if (last == 0 || ch->n - k > sync_max) { mode = 1; }
-    if (ch->n - k > sync_max) { k = ch->n - sync_max; }
-    for i: int64 in k..ch->n {
-      put_msg(ch->msgs[i], 0, CHAT_MSG_OLD);
-      send_to(cl);
-    }
-    synced(cl, c, k > 0, mode);
-  }
-  println("{user_name(u)} connected");
-}
-
-fn clean_text(text: string, buf: uint8*) -> int64 {
-  var n: int64 = (int64)text.length;
-  var a: int64 = 0;
-  var z: int64 = n;
-  while (a < z && (int32)(uint8)text.chars[a] <= 32) { a = a + 1; }
-  while (z > a && (int32)(uint8)text.chars[z - 1] <= 32) { z = z - 1; }
-  for i: int64 in a..z {
-    var c: uint8 = text.chars[i];
-    if (c < (uint8)32 || c == (uint8)127) { c = (uint8)32; }
-    buf[i - a] = c;
-  }
-  return z - a;
-}
-
-fn on_send(cl: Client*, r: ChatRd*, now: int64) {
-  var token: int64 = chat_get_u32(r);
-  var chan: string = chat_get_str(r);
-  var text: string = chat_get_text(r);
-  if (r->bad) { cl->dead = true; return; }
-  var c: int64 = find_chan(chan);
-  if (c < 0) {
-    notice(cl, token, "There is no channel #{chan}.");
-    return;
-  }
-  var gain: int64 = (now - cl->refill) / REFILL_MS;
-  if (gain > 0) {
-    cl->tokens = cl->tokens + gain;
-    if (cl->tokens > BURST) { cl->tokens = BURST; }
-    cl->refill = cl->refill + gain * REFILL_MS;
-  }
-  if (cl->tokens <= 0) {
-    notice(cl, token, "Too many messages at once. Wait a moment and send again.");
-    return;
-  }
-  var buf: uint8[4000];
-  var n: int64 = clean_text(text, &buf[0]);
-  if (n == 0) {
-    notice(cl, token, "");
-    return;
-  }
-  cl->tokens = cl->tokens - 1;
-  var clean: string = view(&buf[0], n);
-  var m: Msg* = add_msg(next_id, time_unix_ms(), c, user_name(cl->user), clean);
-  if (m == 0) { return; }
-  var rec: ChatBuf;
-  chat_put_u8(&rec, REC_MSG);
-  chat_put_u64(&rec, m->id);
-  chat_put_u64(&rec, m->time);
-  chat_put_str(&rec, chan);
-  chat_put_str(&rec, user_name(cl->user));
-  chat_put_text(&rec, clean);
-  log_write(&rec);
-  chat_buf_free(&rec);
-  put_msg(m, 0, 0);
-  send_all(cl);
-  put_msg(m, token, 0);
-  send_to(cl);
-}
-
-fn on_create(cl: Client*, r: ChatRd*) {
-  var name: string = chat_get_str(r);
-  if (r->bad) { cl->dead = true; return; }
-  if (!chat_channel_ok(name)) {
-    notice(cl, 0, "A channel name is 1 to 24 lower-case letters, digits, dashes or underscores.");
-    return;
-  }
-  if (find_chan(name) >= 0) {
-    notice(cl, 0, "#{name} is already there.");
-    return;
-  }
-  if (nchans >= MAX_CHANNELS) {
-    notice(cl, 0, "The server holds {MAX_CHANNELS} channels at most.");
-    return;
-  }
-  add_chan(name);
-  var rec: ChatBuf;
-  chat_put_u8(&rec, REC_CHANNEL);
-  chat_put_str(&rec, name);
-  log_write(&rec);
-  chat_buf_free(&rec);
-  begin(S_CHANNEL);
-  chat_put_str(&out, name);
-  send_all((Client*)0);
-  println("{user_name(cl->user)} made #{name}");
-}
-
-fn on_history(cl: Client*, r: ChatRd*) {
-  var chan: string = chat_get_str(r);
-  var before: int64 = chat_get_u64(r);
-  var count: int64 = chat_get_u16(r);
-  if (r->bad) { cl->dead = true; return; }
-  var c: int64 = find_chan(chan);
-  if (c < 0) { return; }
-  if (count > (int64)CHAT_HISTORY_MAX) { count = (int64)CHAT_HISTORY_MAX; }
-  var ch: Chan* = &chans[c];
-  var k: int64 = first_after(ch, before - 1);
-  var start: int64 = k - count;
-  if (start < 0) { start = 0; }
-  for i: int64 in start..k {
-    put_msg(ch->msgs[i], 0, CHAT_MSG_OLD);
-    send_to(cl);
-  }
-  synced(cl, c, start > 0, 2);
-}
-
-fn on_message(cl: Client*, r: ChatRd*, now: int64) {
-  var kind: int64 = chat_get_u8(r);
-  if (cl->user < 0 && kind != (int64)C_HELLO) { cl->dead = true; return; }
-  if (kind == (int64)C_HELLO) { on_hello(cl, r, now); }
-  else if (kind == (int64)C_SEND) { on_send(cl, r, now); }
-  else if (kind == (int64)C_CREATE) { on_create(cl, r); }
-  else if (kind == (int64)C_HISTORY) { on_history(cl, r); }
-  else if (kind == (int64)C_PING) { begin(S_PONG); send_to(cl); }
-  else { cl->dead = true; }
-}
-
-fn drop_client(i: int64) {
-  var cl: Client* = clients[i];
-  if (cl->user >= 0) {
-    var u: int64 = cl->user;
-    users[u].online = users[u].online - 1;
-    if (users[u].online <= 0) {
-      users[u].online = 0;
-      presence(u, false, (Client*)0);
-    }
-    println("{user_name(u)} left");
-  }
-  chat_conn_close(&cl->conn);
-  free((rawptr)cl);
-  clients[i] = clients[nclients - 1];
-  nclients = nclients - 1;
-}
-
-fn accept_all(lfd: int64, now: int64) {
-  while (true) {
-    var peer: NetAddr;
-    var fd: int64 = sock_accept_nonblocking(lfd, &peer);
-    if (fd < 0) { return; }
-    if (nclients >= MAX_CLIENTS) {
-      sock_close(fd);
-      continue;
-    }
-    sock_set_option(fd, NET_OPT_NODELAY, 1);
-    sock_set_option(fd, NET_OPT_KEEPALIVE, 1);
-    var cl: Client* = (Client*)malloc((int64)sizeof(Client));
-    memset((rawptr)cl, 0, (int64)sizeof(Client));
-    chat_conn_start(&cl->conn, fd, false, &server_sk[0], &server_pk[0]);
-    cl->conn.last_in = now;
-    cl->user = -1;
-    cl->born = now;
-    cl->tokens = BURST;
-    cl->refill = now;
-    clients[nclients] = cl;
-    nclients = nclients + 1;
-  }
+  if (n < 1) { n = 1; }
+  return n;
 }
 
 fn usage() {
-  println("usage: server [--port N] [--data DIR] [--sync N] [--invite HOST] [--new-code]");
+  println("usage: server [--port N] [--data DIR] [--cores N] [--sync N] [--invite HOST] [--new-code] [--show-record] [--test-crash]");
   println("  --port N       listen on port N (default {CHAT_PORT})");
-  println("  --data DIR     keep the key, the join code and the log in DIR (default ./data)");
-  println("  --sync N       send the newest N messages of each channel to a client that connects (default 200)");
+  println("  --data DIR     keep the key, the join code, the users, the channels and their lines in DIR (default ./data)");
+  println("  --cores N      run on N cores (default: as many as the machine has, at most {CORES})");
+  println("  --sync N       send the newest N lines of each channel to a client that connects (default 200)");
   println("  --invite HOST  print the invite for clients that reach this server as HOST, then stop");
   println("  --new-code     make a new join code; old invites stop working for new people");
+  println("  --show-record  print the last messages each core ran before the server last stopped");
+  println("  --test-crash   for tests: a line that says /crash makes its room fail, and alph starts it again");
 }
 
 fn main(argc: int32, argv: cstring*) -> int32 {
-  var port: int32 = CHAT_PORT;
-  var dir: string = "data";
+  var port: int64 = (int64)CHAT_PORT;
+  var d: string = "data";
   var invite: string = "";
   var want_invite: bool = false;
   var new_code: bool = false;
+  var show: bool = false;
+  g_count = cpus();
   var i: int32 = 1;
   while (i < argc) {
     var a: string = str_from_cstr(argv[i]);
     if (a == "--port" && i + 1 < argc) {
       i = i + 1;
-      port = (int32)str_to_i64_or(str_from_cstr(argv[i]), 0);
+      port = str_to_i64_or(str_from_cstr(argv[i]), 0);
     } else if (a == "--data" && i + 1 < argc) {
       i = i + 1;
-      dir = str_from_cstr(argv[i]);
+      d = str_from_cstr(argv[i]);
+    } else if (a == "--cores" && i + 1 < argc) {
+      i = i + 1;
+      g_count = str_to_i64_or(str_from_cstr(argv[i]), 1);
+    } else if (a == "--sync" && i + 1 < argc) {
+      i = i + 1;
+      g_sync_max = str_to_i64_or(str_from_cstr(argv[i]), 200);
+      if (g_sync_max < 1) { g_sync_max = 1; }
     } else if (a == "--invite" && i + 1 < argc) {
       i = i + 1;
       invite = str_from_cstr(argv[i]);
       want_invite = true;
-    } else if (a == "--sync" && i + 1 < argc) {
-      i = i + 1;
-      sync_max = str_to_i64_or(str_from_cstr(argv[i]), 200);
-      if (sync_max < 1) { sync_max = 1; }
     } else if (a == "--new-code") {
       new_code = true;
+    } else if (a == "--show-record") {
+      show = true;
+    } else if (a == "--test-crash") {
+      g_test_crash = true;
     } else {
       usage();
       return 2;
     }
     i = i + 1;
   }
-  if (port <= 0 || port > 65535) {
+  if (port <= 0 || port > 65535 || d.length > 900) {
     usage();
     return 2;
   }
-  fs_mkdir_all(dir, 448);
-  if (!fs_is_dir(dir)) {
-    println("cannot make the data folder {dir}");
+  if (g_count < 1) { g_count = 1; }
+  if (g_count > CORES) { g_count = CORES; }
+  copy_in(&g_dir[0], &g_dirlen, 900, d);
+  if (show) { return show_record(); }
+  fs_mkdir_all(dir(), 448);
+  fs_mkdir_all("{dir()}/rooms", 448);
+  if (!fs_is_dir("{dir()}/rooms")) {
+    println("cannot make the data folder {dir()}");
     return 1;
   }
-  if (!load_keys(dir, new_code)) { return 1; }
+  if (!load_keys(new_code)) { return 1; }
   if (want_invite) {
     print_invite(invite, port);
     return 0;
@@ -689,68 +1357,63 @@ fn main(argc: int32, argv: cstring*) -> int32 {
     print_invite("HOST", port);
     return 0;
   }
-  if (!log_open("{dir}/chat.log")) { return 1; }
-  if (nchans == 0) {
-    add_chan("general");
+  var listener: int64 = alph_tcp_listen_on(0, port, 128);
+  if (listener < 0) {
+    println("cannot listen on port {port}");
+    return 1;
+  }
+
+  g_cores.init(&g_core[0], (Word)g_count, &g_actors[0], (Word)SLOTS, &g_mail[0], (Word)ROOM);
+  g_cores.lanes(&g_lanes[0], &g_letters[0], (Word)LANE);
+  g_wheel.init(&g_core[0].node, &g_timers[0], 256, &g_spokes[0], 64);
+  g_life.init(&g_cores, &g_watches[0], 4, &g_keeps[0], 80);
+  start_record();
+
+  g_hall.ufd = -1;
+  g_hall.cfd = -1;
+  hall_load(&g_hall);
+  if (opened_rooms() == 0) {
     var rec: ChatBuf;
     chat_put_u8(&rec, REC_CHANNEL);
     chat_put_str(&rec, "general");
-    log_write(&rec);
+    append(g_hall.cfd, &g_hall.cend, &rec);
     chat_buf_free(&rec);
+    open_room("general");
   }
-  var addr: NetAddr = net_addr_any(NET_IPV4, port);
-  var lfd: int64 = -1;
-  match (tcp_listen(&addr, 128)) {
-    case Ok(fd): { lfd = fd; }
-    case Err(e): {
-      println("cannot listen on port {port}: {net_error_text(e.code)}");
+  g_hall_pid = g_cores.spawn_on(0, &hall, (rawptr)&g_hall);
+  g_hall.pid = g_hall_pid;
+  if (g_hall_pid == 0 || g_life.keep(g_hall_pid, &hall_reset, 1000000) != ALPH_OK) {
+    println("cannot start the hall");
+    return 1;
+  }
+  // every room there may be, spread over the cores, idle until its channel is made
+  for k: int64 in 0..ROOMS {
+    var r: RoomState* = &g_rooms[k];
+    r->idx = k;
+    r->opened = 0;
+    r->fd = -1;
+    r->pid = g_cores.spawn_on((Word)(k % g_count), &room, (rawptr)r);
+    g_room_pid[k] = r->pid;
+    if (r->pid == 0 || g_life.keep(r->pid, &room_reset, 1000000) != ALPH_OK) {
+      println("cannot start the rooms");
       return 1;
     }
   }
-  sock_set_nonblocking(lfd, true);
-  clients = (Client**)malloc(MAX_CLIENTS * 8);
-  var fds: NetPollFd* = (NetPollFd*)malloc((MAX_CLIENTS + 1) * (int64)sizeof(NetPollFd));
-  println("listening on port {port}: {nusers} users, {nchans} channels, {nmsgs} messages");
-  print_invite("HOST", port);
-  while (true) {
-    var nf: int64 = nclients;
-    fds[0].fd = lfd;
-    fds[0].events = NET_POLL_IN;
-    fds[0].revents = 0;
-    for k: int64 in 0..nf {
-      var cl: Client* = clients[k];
-      fds[k + 1].fd = cl->conn.fd;
-      fds[k + 1].events = NET_POLL_IN;
-      if (cl->conn.outb.n > 0) { fds[k + 1].events = NET_POLL_IN | NET_POLL_OUT; }
-      fds[k + 1].revents = 0;
+  for k: int64 in 0..g_count {
+    var dr: Door* = &g_doors[k];
+    dr->core = k;
+    dr->listener = listener;
+    dr->next = 0;
+    dr->pid = g_cores.spawn_on((Word)k, &door, (rawptr)dr);
+    if (dr->pid == 0 || g_poll[k].init_own(&g_core[k].node, &g_ears[k * FDS], (Word)FDS) != ALPH_OK) {
+      println("cannot start the doors");
+      return 1;
     }
-    var pr: int64 = sock_poll(fds, (int32)(nf + 1), 1000);
-    var now: int64 = time_mono_ms();
-    if (pr > 0) {
-      for k: int64 in 0..nf {
-        var cl: Client* = clients[k];
-        var rev: int32 = fds[k + 1].revents;
-        if ((rev & (NET_POLL_IN | NET_POLL_HUP | NET_POLL_ERR)) != 0) {
-          if (!chat_conn_read(&cl->conn, now)) { cl->dead = true; }
-          while (!cl->dead) {
-            var r: ChatRd = chat_conn_next(&cl->conn);
-            if (r.bad) { break; }
-            on_message(cl, &r, now);
-          }
-          if (cl->conn.state == CHAT_CONN_DEAD) { cl->dead = true; }
-        }
-      }
-      if ((fds[0].revents & NET_POLL_IN) != 0) { accept_all(lfd, now); }
-    }
-    var k: int64 = nclients - 1;
-    while (k >= 0) {
-      var cl: Client* = clients[k];
-      if (!cl->dead && cl->conn.outb.n > 0 && !chat_conn_flush(&cl->conn)) { cl->dead = true; }
-      if (cl->conn.state == CHAT_CONN_SHAKE && now - cl->born > SHAKE_MS) { cl->dead = true; }
-      if (now - cl->conn.last_in > IDLE_MS) { cl->dead = true; }
-      if (cl->dead) { drop_client(k); }
-      k = k - 1;
-    }
+    g_wheel.after(TICK_MS, dr->pid, TAG_TICK, 0);
   }
+  g_poll[0].want(listener, ALPH_READ, g_doors[0].pid, TAG_ACCEPT);
+  println("listening on port {port} with {g_count} cores: {g_hall.nusers} users, {opened_rooms()} channels");
+  print_invite("HOST", port);
+  g_cores.run();
   return 0;
 }

@@ -107,6 +107,31 @@ export fn chat_conn_read(c: ChatConn*, now: int64) -> bool {
   return true;
 }
 
+// reads until the socket has nothing more, or 1 MB came in one go. returns 0
+// when the peer closed or failed, 1 when the socket is empty, 2 when it may
+// hold more: with an edge-triggered poll, read again without waiting.
+export fn chat_conn_drain(c: ChatConn*, now: int64) -> int32 {
+  if (c->inat > 0) {
+    chat_buf_drop(&c->inb, c->inat);
+    c->inat = 0;
+  }
+  var got: bool = false;
+  var out: int32 = 2;
+  for i: int32 in 0..64 {
+    if (!chat_buf_reserve(&c->inb, 16384)) { return 0; }
+    var r: int64 = sock_recv(c->fd, &c->inb.p[c->inb.n], 16384);
+    if (r == -NET_EAGAIN || r == -NET_EINTR) {
+      out = 1;
+      break;
+    }
+    if (r <= 0) { return 0; }
+    c->inb.n = c->inb.n + r;
+    got = true;
+  }
+  if (got) { c->last_in = now; }
+  return out;
+}
+
 // the next message, opened, as a reader over c->plain; .bad when there is none.
 // sets c->state to dead on a frame that does not open.
 export fn chat_conn_next(c: ChatConn*) -> ChatRd {

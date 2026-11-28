@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # builds the server and the client for linux, and the client for windows.
 # usage: ./build.sh [server|client|windows|tests]...   (no argument: all of them)
-# needs the mettle compiler (METTLE, default ../Mettle/bin/mettle) and, for windows,
+# the server is built on alph (../alph). needs the mettle compiler (METTLE, default ../Mettle/bin/mettle) and, for windows,
 # x86_64-w64-mingw32-gcc (MINGW_CC).
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -10,7 +10,7 @@ MINGW_CC="${MINGW_CC:-x86_64-w64-mingw32-gcc}"
 RT="$(cd "$(dirname "$METTLE")" && pwd)/runtime"
 mkdir -p build/win
 
-server()  { "$METTLE" --build --release src/server/server.mettle -o build/server; }
+server()  { "$METTLE" --build -s --release -I ../alph/ports/host src/server/server.mettle -o build/server; }
 client()  { "$METTLE" --build --release -lc src/client/client.mettle -o build/chat; }
 tests()   {
   "$METTLE" --build tests/crypto_test.mettle -o build/crypto_test

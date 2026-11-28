@@ -1,3 +1,4 @@
 chat=./src
 cryptex=../cryptex/src
 mythic=../mythic_ui/src
+alph=../alph/src

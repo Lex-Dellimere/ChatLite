@@ -47,8 +47,10 @@ export struct ChatChan {
   unread: int32;
   more: bool;
   asking: bool;
-  // a sync is answering with ids above this; held ones at or below it may be dropped
-  held_low: bool;
+  // the newest id heard here, and what it was when the last hello went out:
+  // a sync answers with ids above that, and held ones at or below it may be dropped
+  seen: int64;
+  hello_seen: int64;
 }
 
 export struct ChatPend {
@@ -88,8 +90,6 @@ export struct ChatCore {
   pend: ChatPend*;
   npend: int64;
   cappend: int64;
-  last_seen: int64;
-  hello_seen: int64;
   next_token: int64;
   selected: int64;
   // goes up whenever something the window shows has changed
@@ -290,7 +290,6 @@ fn clear_model(c: ChatCore*) {
   for i: int64 in 0..c->npend { free((rawptr)c->pend[i].text); }
   c->npend = 0;
   c->nonline = 0;
-  c->last_seen = 0;
   c->selected = 0;
   c->version = c->version + 1;
 }
@@ -325,7 +324,7 @@ fn insert_msg(c: ChatCore*, ch: ChatChan*, id: int64, time: int64, author: strin
     free_msgs(ch, ch->n - KEEP_MAX);
     ch->more = true;
   }
-  if (id > c->last_seen) { c->last_seen = id; }
+  if (id > ch->seen) { ch->seen = id; }
   return true;
 }
 
@@ -412,11 +411,15 @@ fn send_hello(c: ChatCore*) {
   chat_put_u8(&b, (int64)CHAT_VERSION);
   chat_put_str(&b, chat_core_name(c));
   chat_put_str(&b, chat_invite_code(&c->inv));
-  chat_put_u64(&b, c->last_seen);
+  chat_put_u16(&b, c->nchans);
+  for i: int64 in 0..c->nchans {
+    var ch: ChatChan* = &c->chans[i];
+    chat_put_str(&b, chat_chan_name(ch));
+    chat_put_u64(&b, ch->seen);
+    ch->hello_seen = ch->seen;
+  }
   send_buf(c, &b);
   chat_buf_free(&b);
-  c->hello_seen = c->last_seen;
-  for i: int64 in 0..c->nchans { c->chans[i].held_low = c->chans[i].n > 0; }
 }
 
 fn send_pending(c: ChatCore*, p: ChatPend*) {
@@ -491,13 +494,13 @@ fn handle(c: ChatCore*, r: ChatRd*, now: int64) {
     if (mode == 1) {
       // a gap: what was held from before is no longer next to what came
       var k: int64 = 0;
-      while (k < ch->n && ch->msgs[k]->id <= c->hello_seen) { k = k + 1; }
+      while (k < ch->n && ch->msgs[k]->id <= ch->hello_seen) { k = k + 1; }
       free_msgs(ch, k);
       ch->more = more;
     } else if (mode == 2) {
       ch->more = more;
       ch->asking = false;
-    } else if (!ch->held_low) {
+    } else if (ch->hello_seen == 0) {
       ch->more = more;
     }
     c->version = c->version + 1;
@@ -673,7 +676,7 @@ export fn chat_core_older(c: ChatCore*, chan: int64) {
   if (c->state != CS_READY || chan < 0 || chan >= c->nchans) { return; }
   var ch: ChatChan* = &c->chans[chan];
   if (!ch->more || ch->asking) { return; }
-  var before: int64 = c->last_seen + 1;
+  var before: int64 = ch->seen + 1;
   if (ch->n > 0) { before = ch->msgs[0]->id; }
   var b: ChatBuf;
   out_begin(&b, C_HISTORY);

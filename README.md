@@ -8,7 +8,7 @@ The server runs on one Linux machine and keeps everything that was said. The cli
 
 ## Building
 
-You need the Mettle compiler next to this folder (`../Mettle/bin/mettle`, or set `METTLE`), the `cryptex` and `mythic_ui` folders next to this one (paths in `mettle.deps`), and `x86_64-w64-mingw32-gcc` for the Windows build.
+You need the Mettle compiler next to this folder (`../Mettle/bin/mettle`, or set `METTLE`), the `alph`, `cryptex` and `mythic_ui` folders next to this one (paths in `mettle.deps`), and `x86_64-w64-mingw32-gcc` for the Windows build.
 
 ```bash
 ./build.sh
@@ -16,7 +16,7 @@ You need the Mettle compiler next to this folder (`../Mettle/bin/mettle`, or set
 
 That builds:
 
-- `build/server`, the server: a static Linux x86-64 binary of about 120 KB.
+- `build/server`, the server, built on the alph actor library: a static Linux x86-64 binary.
 - `build/chat`, the client for Linux. It loads OpenGL at run time and draws on the CPU when there is none.
 - `build/chat.exe`, the client for Windows. Mettle compiles it to a Windows object and mingw's linker turns it into an exe.
 - the tests in `build/`.
@@ -68,7 +68,8 @@ These steps assume an Ubuntu or Debian VM on x86-64 with a public IP address.
 Useful afterwards:
 
 - `journalctl -u chat -f` shows who connects and leaves.
-- `/var/lib/chat` holds all of the server's state: `server.key`, `join.code` and `chat.log`. Back up that folder. A new `server.key` means every client has to be given a new invite.
+- `/var/lib/chat` holds all of the server's state: `server.key`, `join.code`, `users.log`, `channels.log` and a file for each channel in `rooms/`. Back up that folder. A new `server.key` means every client has to be given a new invite.
+- `sudo chat-server --data /var/lib/chat --show-record` prints the last messages each core of the server ran, read from `/var/lib/chat/record`. The file outlives the process, so after a crash it shows what the server was doing.
 - To stop new people from joining with an old invite, run `sudo chat-server --data /var/lib/chat --new-code`, then `sudo systemctl restart chat`, and send the new invite. People who already joined keep working.
 - To update the server, copy the new binary over `/usr/local/bin/chat-server` and run `sudo systemctl restart chat`. Clients reconnect within a few seconds.
 
@@ -81,7 +82,7 @@ sequenceDiagram
   C->>S: Noise IK message 1: ephemeral key, client key sealed
   S->>C: Noise IK message 2: ephemeral key
   Note over C,S: every later frame is sealed with ChaCha20-Poly1305
-  C->>S: hello: name, join code, last message id seen
+  C->>S: hello: name, join code, the last id seen in each channel
   S->>C: welcome: your name, channels
   S->>C: who is here, then what was missed in each channel
   C->>S: send, make a channel, ask for older lines, ping
@@ -94,17 +95,24 @@ The handshake is `Noise_IK_25519_ChaChaPoly_BLAKE2b`. X25519 and the hash come f
 
 The protocol lives in `src/proto`, which both programs import. `src/proto/wire.mettle` lists every message and its fields.
 
-The server is one thread with one poll loop. It keeps every message in memory and appends each user, channel and message to `chat.log` as a record with a length and a checksum, synced to disk before anyone hears of it. At start it reads the log back. A record that a crash cut short is dropped and the file is cut back to the last whole record. A client that falls far behind on reading, stays silent for 90 seconds, or sends more than 20 messages at once is dropped or slowed down.
+The server runs on alph. Each core has a door actor that holds the connections given to it: the core waits on their sockets itself, and the door reads, opens and seals every frame. A hall actor knows the users, the channels and who is connected. Each channel is a room actor that keeps its lines in memory and appends each one to its own file, synced to disk before anyone hears of it. The hall and the rooms are kept actors: when a handler crashes, alph reads their state back from their files and they go on with the same pid, so no other actor has to learn a new one. A line that crashed its room is lost, and its sender sees it as unsent until it reconnects.
+
+A record that a crash cut short is dropped when its file is read, and the file is cut back to the last whole record. A client that falls far behind on reading or stays silent for 90 seconds is dropped, and one that sends more than 20 lines at once is slowed down.
 
 ```mermaid
 flowchart LR
   subgraph client
     window[client.mettle: the window] --> core[core.mettle: settings, connection, model]
   end
-  subgraph server
-    loop[server.mettle: poll loop] --> log[(chat.log)]
+  subgraph server on alph
+    door[a door on each core] -- hello --> hall[hall: users, channels, who is here]
+    door -- lines, history --> room[a room for each channel]
+    hall -- posts --> door
+    room -- posts --> door
+    room --> files[(rooms/*.log)]
+    hall --> ufiles[(users.log, channels.log)]
   end
-  core <-- proto: conn, wire, noise --> loop
+  core <-- proto: conn, wire, noise --> door
 ```
 
 ## Tests
@@ -115,7 +123,7 @@ build/crypto_test
 build/cipher_match
 ```
 
-`tests/e2e.sh` runs the server and headless clients (`tests/bot.mettle`, which drives the same client core as the window) and checks 19 things: two clients hear each other, both come back after the server restarts, a line sent across the restart arrives, a newcomer loads the history and pages back through it, a wrong join code, a taken name and a wrong server key are refused, a flood is slowed, and a log with a torn last record loads.
+`tests/e2e.sh` runs the server and headless clients (`tests/bot.mettle`, which drives the same client core as the window) and checks 23 things: two clients hear each other, both come back after the server restarts, a line sent across the restart arrives, a newcomer loads the history and pages back through it, a wrong join code, a taken name and a wrong server key are refused, a flood is slowed, a log with a torn last record loads, a room that crashes comes back with its history and takes new lines, and the record can be read after `kill -9`. The crash comes from `--test-crash`, a flag for tests that makes a line saying `/crash` fail its room.
 
 ## Limits
 
@@ -123,5 +131,6 @@ build/cipher_match
 - Message text cannot be selected or copied in the window yet.
 - The client looks up the server's host name on the window's thread, so a slow DNS server can hold the window for up to three seconds while it reconnects.
 - If the connection drops after the server took a message but before the sender heard back, the client sends it again and it shows twice.
-- The server keeps every message in memory, about 150 bytes for a short line. A team that writes ten thousand lines a day needs about half a gigabyte after a year.
+- The server keeps every line in memory, about 100 bytes for a short one. A team that writes ten thousand lines a day needs about 400 MB after a year.
+- The server holds 64 channels and 4,096 connections at most.
 - There is no way to remove a person yet. A new join code stops new people from joining with an old invite.
