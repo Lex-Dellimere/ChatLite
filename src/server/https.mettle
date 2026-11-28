@@ -1,0 +1,192 @@
+// what a door does with a socket: tls (mtls), then an http request that
+// upgrades to a websocket, then the chat's bytes in and out of a ChatConn.
+// a plain web request gets a short page and is closed.
+
+import "std/mem";
+import "std/socket";
+import "mtls/mtls";
+import "cryptex/hash/legacy";
+import "chat/proto/wire";
+import "chat/proto/conn";
+import "chat/proto/ws";
+
+export const WEB_HEAD: int32 = 0;   // reading the http request
+export const WEB_WS: int32 = 1;     // a websocket: chat bytes
+export const WEB_DONE: int32 = 2;   // answered: close once it is sent
+
+const HEAD_MAX: int64 = 8192;
+const WS_GUID: string = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+export struct ChatWeb {
+  tls: MtlsConn*;
+  ws: ChatWs;
+  head: ChatBuf;
+  phase: int32;
+}
+
+export fn chat_web_start(w: ChatWeb*, cfg: MtlsConfig*) -> bool {
+  memset((rawptr)w, 0, (int64)sizeof(ChatWeb));
+  w->tls = mtls_server_new(cfg);
+  return w->tls != 0;
+}
+
+export fn chat_web_free(w: ChatWeb*) {
+  if (w->tls != 0) { mtls_conn_free(w->tls); }
+  w->tls = (MtlsConn*)0;
+  chat_ws_free(&w->ws);
+  chat_buf_free(&w->head);
+}
+
+fn tls_put(w: ChatWeb*, p: uint8*, n: int64) {
+  if (n > 0) { mtls_conn_write(w->tls, p, n); }
+}
+
+fn answer(w: ChatWeb*, status: string, body: string) {
+  var r: string = "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {body.length}\r\nConnection: close\r\n\r\n{body}";
+  tls_put(w, r.chars, (int64)r.length);
+  w->phase = WEB_DONE;
+}
+
+fn upgrade(w: ChatWeb*, key: string) {
+  var both: ChatBuf;
+  chat_put_bytes(&both, key.chars, (int64)key.length);
+  chat_put_bytes(&both, WS_GUID.chars, (int64)WS_GUID.length);
+  var sum: CrSha1;
+  cr_sha1(&sum, both.p, both.n);
+  chat_buf_free(&both);
+  var acc: uint8[32];
+  var n: int64 = chat_base64(&acc[0], &sum.b[0], 20);
+  var a: string;
+  a.chars = (cstring)&acc[0];
+  a.length = (uint64)n;
+  var r: string = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {a}\r\n\r\n";
+  tls_put(w, r.chars, (int64)r.length);
+  w->phase = WEB_WS;
+}
+
+// bytes the tls layer opened: the request, then websocket frames
+fn plain(w: ChatWeb*, cc: ChatConn*, p: uint8*, n: int64) -> bool {
+  if (w->phase == WEB_WS) {
+    var reply: ChatBuf;
+    var ok: bool = chat_ws_take(&w->ws, p, n, &cc->inb, &reply, false);
+    tls_put(w, reply.p, reply.n);
+    chat_buf_free(&reply);
+    if (w->ws.closed) { w->phase = WEB_DONE; }
+    return ok;
+  }
+  if (w->phase != WEB_HEAD) { return true; }
+  chat_put_bytes(&w->head, p, n);
+  var end: int64 = chat_http_end(w->head.p, w->head.n);
+  if (end < 0) {
+    if (w->head.n > HEAD_MAX) { return false; }
+    return true;
+  }
+  var h: uint8* = w->head.p;
+  var get: string = "GET ";
+  var is_get: bool = end > 4;
+  for i: int64 in 0..4 {
+    if (is_get && h[i] != get.chars[i]) { is_get = false; }
+  }
+  var key: string = chat_http_header(h, end, "Sec-WebSocket-Key");
+  var up: string = chat_http_header(h, end, "Upgrade");
+  var path_ok: bool = end > 4 + (int64)CHAT_WS_PATH.length;
+  for i: int64 in 0..(int64)CHAT_WS_PATH.length {
+    if (path_ok && h[4 + i] != CHAT_WS_PATH.chars[i]) { path_ok = false; }
+  }
+  if (is_get && path_ok && key.length > 0 && chat_http_has(up, "websocket")) {
+    upgrade(w, key);
+    if (w->head.n > end) {
+      // frames that came right behind the request
+      var rest: int64 = w->head.n - end;
+      var tail: uint8* = (uint8*)malloc(rest);
+      memcpy((rawptr)tail, (rawptr)&h[end], rest);
+      chat_buf_free(&w->head);
+      var ok: bool = plain(w, cc, tail, rest);
+      free((rawptr)tail);
+      return ok;
+    }
+    chat_buf_free(&w->head);
+    return true;
+  }
+  if (is_get) {
+    answer(w, "200 OK", "This is a chat server. Connect to it with the chat app and an invite.\n");
+  } else {
+    answer(w, "405 Method Not Allowed", "This is a chat server.\n");
+  }
+  chat_buf_free(&w->head);
+  return true;
+}
+
+// sends what tls has queued. false when the socket is broken or the peer is too far behind.
+fn send_out(w: ChatWeb*, fd: int64) -> bool {
+  while (true) {
+    var p: uint8* = (uint8*)0;
+    var n: int64 = mtls_conn_out_peek(w->tls, &p);
+    if (n <= 0) { return true; }
+    var put: int64 = sock_send(fd, p, n);
+    if (put == -NET_EAGAIN || put == -NET_EINTR) {
+      return n <= CHAT_OUT_MAX;
+    }
+    if (put <= 0) { return false; }
+    mtls_conn_out_done(w->tls, put);
+  }
+  return true;
+}
+
+// reads the socket until it is empty, or 1 MB came. returns 0 when the
+// connection is over, 1 when the socket is empty, 2 when it may hold more.
+export fn chat_web_read(w: ChatWeb*, cc: ChatConn*, now: int64) -> int32 {
+  var fd: int64 = cc->fd;
+  var buf: uint8[16384];
+  var out: int32 = 2;
+  var got: int64 = 0;
+  while (got < 1048576) {
+    var p: uint8* = (uint8*)0;
+    var room: int64 = mtls_conn_in_space(w->tls, &p);
+    if (room <= 0) { return 0; }
+    var r: int64 = sock_recv(fd, p, room);
+    if (r == -NET_EAGAIN || r == -NET_EINTR) {
+      out = 1;
+      break;
+    }
+    if (r <= 0) { return 0; }
+    got = got + r;
+    cc->last_in = now;
+    if (mtls_conn_in_commit(w->tls, r) < 0) {
+      send_out(w, fd);
+      return 0;
+    }
+    // what the tls layer opened, until it wants more
+    while (true) {
+      var n: int64 = mtls_conn_read(w->tls, &buf[0], 16384);
+      if (n == (int64)MTLS_E_WANT_IO) { break; }
+      if (n <= 0) {
+        send_out(w, fd);
+        return 0;
+      }
+      if (!plain(w, cc, &buf[0], n)) { return 0; }
+    }
+    if (mtls_conn_error(w->tls) != 0) { return 0; }
+  }
+  if (!send_out(w, fd)) { return 0; }
+  return out;
+}
+
+// the chat bytes in cc->outb go out as one websocket message. false when the connection is over.
+export fn chat_web_write(w: ChatWeb*, cc: ChatConn*) -> bool {
+  if (cc->outb.n > 0 && w->phase == WEB_WS && !mtls_conn_handshaking(w->tls)) {
+    var f: ChatBuf;
+    chat_ws_frame(&f, cc->outb.p, cc->outb.n, false);
+    tls_put(w, f.p, f.n);
+    chat_buf_free(&f);
+    cc->outb.n = 0;
+  }
+  return send_out(w, cc->fd);
+}
+
+// answered and sent: the connection can close
+export fn chat_web_done(w: ChatWeb*) -> bool {
+  if (w->phase != WEB_DONE) { return false; }
+  var p: uint8* = (uint8*)0;
+  return mtls_conn_out_peek(w->tls, &p) <= 0;
+}

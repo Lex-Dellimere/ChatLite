@@ -1,4 +1,5 @@
 chat=./src
-cryptex=../cryptex/src
-mythic=../mythic_ui/src
-alph=../alph/src
+cryptex=../mettle/cryptex/src
+mythic=../mettle/mythic_ui/src
+alph=../mettle/alph/src
+mtls=../mettle/mtls/src

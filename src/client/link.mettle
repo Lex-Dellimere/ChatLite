@@ -1,0 +1,246 @@
+// how the client reaches the server: tcp, through an http proxy when one is
+// set, tls, an http request that upgrades to a websocket, and in it the
+// chat's own bytes. the link moves bytes between the socket and a ChatConn.
+
+import "std/mem";
+import "std/socket";
+import "chat/proto/wire";
+import "chat/proto/conn";
+import "chat/proto/tls";
+import "chat/proto/ws";
+
+export const LINK_PROXY: int32 = 0;   // waiting for the proxy to say the tunnel is up
+export const LINK_TLS: int32 = 1;
+export const LINK_HTTP: int32 = 2;    // waiting for the upgrade's answer
+export const LINK_OPEN: int32 = 3;
+export const LINK_FAILED: int32 = 4;
+
+export struct ChatLink {
+  fd: int64;
+  phase: int32;
+  tls: ChatTls;
+  ws: ChatWs;
+  head: ChatBuf;
+  wire: ChatBuf;         // bytes for the socket that it has not taken yet
+  host: uint8[256];
+  hlen: int64;
+  port: int32;
+  why: uint8[160];
+  wlen: int64;
+}
+
+fn view(p: uint8*, n: int64) -> string {
+  var s: string = "";
+  if (n > 0) { s.chars = (cstring)p; s.length = (uint64)n; }
+  return s;
+}
+
+export fn chat_link_why(l: ChatLink*) -> string { return view(&l->why[0], l->wlen); }
+
+fn fail(l: ChatLink*, why: string) {
+  l->phase = LINK_FAILED;
+  var n: int64 = (int64)why.length;
+  if (n > 160) { n = 160; }
+  memcpy((rawptr)&l->why[0], (rawptr)why.chars, n);
+  l->wlen = n;
+}
+
+fn host(l: ChatLink*) -> string { return view(&l->host[0], l->hlen); }
+
+fn take_tls_out(l: ChatLink*) {
+  if (l->tls.out.n > 0) {
+    chat_put_bytes(&l->wire, l->tls.out.p, l->tls.out.n);
+    l->tls.out.n = 0;
+  }
+}
+
+fn start_tls(l: ChatLink*) {
+  chat_tls_start(&l->tls, host(l));
+  take_tls_out(l);
+  l->phase = LINK_TLS;
+}
+
+// begins on a connected socket; through a proxy, it first asks for a tunnel
+export fn chat_link_start(l: ChatLink*, fd: int64, to: string, port: int32, proxied: bool) {
+  memset((rawptr)l, 0, (int64)sizeof(ChatLink));
+  l->fd = fd;
+  var n: int64 = (int64)to.length;
+  if (n > 255) { n = 255; }
+  memcpy((rawptr)&l->host[0], (rawptr)to.chars, n);
+  l->hlen = n;
+  l->port = port;
+  if (proxied) {
+    var h: string = host(l);
+    var req: string = "CONNECT {h}:{port} HTTP/1.1\r\nHost: {h}:{port}\r\nUser-Agent: chat\r\n\r\n";
+    chat_put_bytes(&l->wire, req.chars, (int64)req.length);
+    l->phase = LINK_PROXY;
+  } else {
+    start_tls(l);
+  }
+}
+
+export fn chat_link_open(l: ChatLink*) -> bool { return l->phase == LINK_OPEN; }
+
+export fn chat_link_free(l: ChatLink*) {
+  chat_tls_free(&l->tls);
+  chat_ws_free(&l->ws);
+  chat_buf_free(&l->head);
+  chat_buf_free(&l->wire);
+  l->phase = LINK_FAILED;
+}
+
+// the status line of an http answer, for a message
+fn status_line(p: uint8*, n: int64) -> string {
+  var z: int64 = 0;
+  while (z < n && z < 80 && p[z] != (uint8)13 && p[z] != (uint8)10) { z = z + 1; }
+  return view(p, z);
+}
+
+fn status_is(p: uint8*, n: int64, code: string) -> bool {
+  // HTTP/1.x NNN
+  if (n < 12) { return false; }
+  for i: int64 in 0..3 {
+    if (p[9 + i] != code.chars[i]) { return false; }
+  }
+  return p[0] == (uint8)72 && p[8] == (uint8)32;
+}
+
+fn ws_bytes(l: ChatLink*, cc: ChatConn*, p: uint8*, n: int64) {
+  var reply: ChatBuf;
+  if (!chat_ws_take(&l->ws, p, n, &cc->inb, &reply, true)) {
+    fail(l, "The server sent a broken websocket frame");
+  }
+  if (reply.n > 0) { chat_tls_write(&l->tls, reply.p, reply.n); }
+  chat_buf_free(&reply);
+  if (l->ws.closed) { fail(l, "The server closed the connection"); }
+}
+
+fn from_tls(l: ChatLink*, cc: ChatConn*) {
+  if (l->phase == LINK_TLS && l->tls.state == TLS_OPEN) {
+    var req: ChatBuf;
+    chat_ws_request(&req, host(l), l->port);
+    chat_tls_write(&l->tls, req.p, req.n);
+    chat_buf_free(&req);
+    l->phase = LINK_HTTP;
+  }
+  if (l->tls.app.n == 0) { return; }
+  if (l->phase == LINK_HTTP) {
+    chat_put_bytes(&l->head, l->tls.app.p, l->tls.app.n);
+    l->tls.app.n = 0;
+    var end: int64 = chat_http_end(l->head.p, l->head.n);
+    if (end < 0) {
+      if (l->head.n > 8192) { fail(l, "The server's answer is not http"); }
+      return;
+    }
+    if (!status_is(l->head.p, end, "101")) {
+      fail(l, "The server did not open the chat: {status_line(l->head.p, end)}");
+      return;
+    }
+    l->phase = LINK_OPEN;
+    if (l->head.n > end) { ws_bytes(l, cc, &l->head.p[end], l->head.n - end); }
+    chat_buf_free(&l->head);
+    return;
+  }
+  if (l->phase == LINK_OPEN) {
+    ws_bytes(l, cc, l->tls.app.p, l->tls.app.n);
+    l->tls.app.n = 0;
+  }
+}
+
+fn tls_why(code: int32) -> string {
+  if (code == 11) { return "The server wants a key exchange this app does not offer"; }
+  if (code == 12 || code == 14) { return "The server does not speak tls 1.3 with chacha20"; }
+  if (code == 30) { return "The server refused the tls handshake"; }
+  return "The tls connection failed";
+}
+
+fn feed(l: ChatLink*, cc: ChatConn*, p: uint8*, n: int64) {
+  if (l->phase == LINK_PROXY) {
+    chat_put_bytes(&l->head, p, n);
+    var end: int64 = chat_http_end(l->head.p, l->head.n);
+    if (end < 0) {
+      if (l->head.n > 8192) { fail(l, "The proxy's answer is not http"); }
+      return;
+    }
+    if (!status_is(l->head.p, end, "200")) {
+      fail(l, "The proxy refused: {status_line(l->head.p, end)}");
+      return;
+    }
+    var rest: int64 = l->head.n - end;
+    var tail: uint8[64];
+    if (rest > 64) { rest = 0; }
+    if (rest > 0) { memcpy((rawptr)&tail[0], (rawptr)&l->head.p[end], rest); }
+    chat_buf_free(&l->head);
+    start_tls(l);
+    if (rest > 0) { feed(l, cc, &tail[0], rest); }
+    return;
+  }
+  if (!chat_tls_feed(&l->tls, p, n)) {
+    fail(l, tls_why(l->tls.why));
+    return;
+  }
+  if (l->tls.state == TLS_CLOSED) {
+    fail(l, "The server closed the connection");
+    return;
+  }
+  from_tls(l, cc);
+  take_tls_out(l);
+}
+
+// sends what the socket takes. false when it is broken.
+fn send_wire(l: ChatLink*) -> bool {
+  while (l->wire.n > 0) {
+    var k: int64 = l->wire.n;
+    if (k > 65536) { k = 65536; }
+    var w: int64 = sock_send(l->fd, l->wire.p, k);
+    if (w == -NET_EAGAIN || w == -NET_EINTR) { break; }
+    if (w <= 0) { return false; }
+    chat_buf_drop(&l->wire, w);
+  }
+  return l->wire.n <= CHAT_OUT_MAX;
+}
+
+// reads what the socket has; chat bytes go to cc->inb. false when the link is over.
+export fn chat_link_read(l: ChatLink*, cc: ChatConn*, now: int64) -> bool {
+  var buf: uint8[16384];
+  for i: int32 in 0..64 {
+    if (l->phase == LINK_FAILED) { break; }
+    var r: int64 = sock_recv(l->fd, &buf[0], 16384);
+    if (r == -NET_EAGAIN || r == -NET_EINTR) { break; }
+    if (r <= 0) {
+      if (l->phase == LINK_FAILED) { break; }
+      if (l->phase == LINK_PROXY) { fail(l, "The proxy closed the connection"); }
+      else if (l->phase == LINK_TLS) { fail(l, "The server closed the connection during the tls handshake"); }
+      else { fail(l, "The server closed the connection"); }
+      break;
+    }
+    cc->last_in = now;
+    feed(l, cc, &buf[0], r);
+  }
+  if (l->phase == LINK_FAILED) { return false; }
+  if (!send_wire(l)) {
+    if (l->phase != LINK_FAILED) { fail(l, "The connection broke"); }
+    return false;
+  }
+  return true;
+}
+
+// the chat bytes in cc->outb go out as one websocket message. false when the link is over.
+export fn chat_link_write(l: ChatLink*, cc: ChatConn*) -> bool {
+  if (l->phase == LINK_FAILED) { return false; }
+  if (l->phase == LINK_OPEN && cc->outb.n > 0) {
+    var f: ChatBuf;
+    chat_ws_frame(&f, cc->outb.p, cc->outb.n, true);
+    chat_tls_write(&l->tls, f.p, f.n);
+    chat_buf_free(&f);
+    cc->outb.n = 0;
+    take_tls_out(l);
+  }
+  if (!send_wire(l)) {
+    fail(l, "The connection broke");
+    return false;
+  }
+  return true;
+}
+
+export fn chat_link_pending(l: ChatLink*) -> bool { return l->wire.n > 0; }

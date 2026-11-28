@@ -157,31 +157,40 @@ fn stream_xor(out: uint8*, inp: uint8*, n: int64, key: uint8*, nonce: uint8*) {
   chat_wipe(&ks[0], 64);
 }
 
-// chacha20-poly1305 as in rfc 8439; out gets n + 16 bytes and may equal plain.
-export fn chat_seal(out: uint8*, key: uint8*, n64: uint64, ad: uint8*, adn: int64, plain: uint8*, n: int64) {
-  var nonce: uint8[12];
+// chacha20-poly1305 as in rfc 8439 with a 12-byte nonce; out gets n + 16 bytes and may equal plain.
+export fn chat_seal_iv(out: uint8*, key: uint8*, nonce: uint8*, ad: uint8*, adn: int64, plain: uint8*, n: int64) {
   var block: uint8[64];
-  nonce_of(&nonce[0], n64);
-  crx_chacha20_block(key, (uint32)0, &nonce[0], &block[0]);
-  stream_xor(out, plain, n, key, &nonce[0]);
+  crx_chacha20_block(key, (uint32)0, nonce, &block[0]);
+  stream_xor(out, plain, n, key, nonce);
   tag_of(&out[n], &block[0], ad, adn, out, n);
   chat_wipe(&block[0], 64);
 }
 
 // opens n bytes of sealed text (tag included) into out, n - 16 bytes; false if it was changed.
-export fn chat_open(out: uint8*, key: uint8*, n64: uint64, ad: uint8*, adn: int64, sealed: uint8*, n: int64) -> bool {
+export fn chat_open_iv(out: uint8*, key: uint8*, nonce: uint8*, ad: uint8*, adn: int64, sealed: uint8*, n: int64) -> bool {
   if (n < CHAT_TAG) { return false; }
-  var nonce: uint8[12];
   var block: uint8[64];
   var tag: uint8[16];
   var m: int64 = n - CHAT_TAG;
-  nonce_of(&nonce[0], n64);
-  crx_chacha20_block(key, (uint32)0, &nonce[0], &block[0]);
+  crx_chacha20_block(key, (uint32)0, nonce, &block[0]);
   tag_of(&tag[0], &block[0], ad, adn, sealed, m);
   chat_wipe(&block[0], 64);
   if (!chat_same(&tag[0], &sealed[m], 16)) { return false; }
-  stream_xor(out, sealed, m, key, &nonce[0]);
+  stream_xor(out, sealed, m, key, nonce);
   return true;
+}
+
+// the same with noise's nonce: four zero bytes and a little-endian counter
+export fn chat_seal(out: uint8*, key: uint8*, n64: uint64, ad: uint8*, adn: int64, plain: uint8*, n: int64) {
+  var nonce: uint8[12];
+  nonce_of(&nonce[0], n64);
+  chat_seal_iv(out, key, &nonce[0], ad, adn, plain, n);
+}
+
+export fn chat_open(out: uint8*, key: uint8*, n64: uint64, ad: uint8*, adn: int64, sealed: uint8*, n: int64) -> bool {
+  var nonce: uint8[12];
+  nonce_of(&nonce[0], n64);
+  return chat_open_iv(out, key, &nonce[0], ad, adn, sealed, n);
 }
 
 export fn chat_cipher_seal(c: ChatCipher*, out: uint8*, plain: uint8*, n: int64) {

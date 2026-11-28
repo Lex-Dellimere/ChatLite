@@ -1,21 +1,22 @@
 #!/usr/bin/env bash
 # builds the server and the client for linux, and the client for windows.
 # usage: ./build.sh [server|client|windows|tests|dist]...   (no argument: all but dist)
-# the server is built on alph (../alph). needs the mettle compiler (METTLE, default ../Mettle/bin/mettle) and, for windows,
+# the server is built on alph (../mettle/alph). needs the mettle compiler (METTLE, default ../mettle/Mettle/bin/mettle) and, for windows,
 # x86_64-w64-mingw32-gcc (MINGW_CC).
 set -euo pipefail
 cd "$(dirname "$0")"
-METTLE="${METTLE:-$(cd .. && pwd)/Mettle/bin/mettle}"
+METTLE="${METTLE:-$(cd .. && pwd)/mettle/Mettle/bin/mettle}"
 MINGW_CC="${MINGW_CC:-x86_64-w64-mingw32-gcc}"
 RT="$(cd "$(dirname "$METTLE")" && pwd)/runtime"
 mkdir -p build/win
 
-server()  { "$METTLE" --build -s --release -I ../alph/ports/host src/server/server.mettle -o build/server; }
+server()  { "$METTLE" --build -s --release -I ../mettle/alph/ports/host src/server/server.mettle -o build/server; }
 client()  { "$METTLE" --build --release -lc src/client/client.mettle -o build/chat; }
 tests()   {
   "$METTLE" --build tests/crypto_test.mettle -o build/crypto_test
   "$METTLE" --build tests/cipher_match.mettle -o build/cipher_match
   "$METTLE" --build tests/bot.mettle -o build/bot
+  "$METTLE" --build tests/tls_test.mettle -o build/tls_test
 }
 windows() {
   command -v "$MINGW_CC" >/dev/null || { echo "build.sh: $MINGW_CC not found" >&2; exit 2; }

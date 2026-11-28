@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # installs the chat server or the chat client on linux.
 #
-#   sudo ./install.sh server [--port N] [--host ADDRESS]
+#   sudo ./install.sh server [--port N] [--host ADDRESS] [--cert FILE --key FILE]
 #   ./install.sh client [--invite TEXT --name NAME]
 #   sudo ./install.sh remove-server [--purge]
 #   ./install.sh remove-client
@@ -35,11 +35,13 @@ azure_public_ip() {
 }
 
 install_server() {
-  local port=7070 host=""
+  local port=443 host="" cert="" key=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --port) port="${2:?--port needs a number}"; shift ;;
       --host) host="${2:?--host needs an address}"; shift ;;
+      --cert) cert="${2:?--cert needs a file}"; shift ;;
+      --key) key="${2:?--key needs a file}"; shift ;;
       *) usage ;;
     esac
     shift
@@ -47,8 +49,21 @@ install_server() {
   [ "$(id -u)" -eq 0 ] || die "the server installs as root: run it with sudo"
   [ "$(uname -m)" = x86_64 ] || die "the server is built for x86-64, and this machine is $(uname -m)"
   command -v systemctl >/dev/null || die "this needs systemd"
+  if [ -n "$cert" ] || [ -n "$key" ]; then
+    if [ -z "$cert" ] || [ -z "$key" ]; then die "give --cert and --key together"; fi
+    if [ ! -r "$cert" ] || [ ! -r "$key" ]; then die "cannot read $cert or $key"; fi
+    cert="$(readlink -f "$cert")"
+    key="$(readlink -f "$key")"
+  fi
   local bin
   bin="$(find_binary server)"
+  # the certificate reaches the service as a systemd credential, readable by it alone
+  local tls_lines="" tls_args=""
+  if [ -n "$cert" ]; then
+    tls_lines="LoadCredential=tls.crt:$cert
+LoadCredential=tls.key:$key"
+    tls_args=" --cert %d/tls.crt --key %d/tls.key"
+  fi
 
   install -m 755 "$bin" /usr/local/bin/chat-server
   cat > /etc/systemd/system/chat.service <<EOF
@@ -58,7 +73,10 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/chat-server --data /var/lib/chat --port $port
+ExecStart=/usr/local/bin/chat-server --data /var/lib/chat --port $port$tls_args
+$tls_lines
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 Restart=always
 RestartSec=2
 DynamicUser=yes
@@ -99,7 +117,8 @@ EOF
   if [ "$host" = HOST ]; then
     echo "replace HOST with the address people use to reach this machine, or run again with --host."
   fi
-  echo "on azure, also allow inbound TCP port $port in the vm's network security group."
+  echo "on azure, the vm's network security group must allow inbound TCP port $port (HTTPS is 443)."
+  echo "check it from anywhere: curl -k https://$host:$port/ answers with a line about the chat server."
   echo "logs: journalctl -u chat -f"
 }
 

@@ -1,4 +1,45 @@
-// the two memory hooks cryptex calls, which the linux runtime has and a mingw link does not.
-// built as an object of its own, so these definitions are not merged with the hooks' declarations.
+// what a mingw link lacks from the mettle runtime: the two memory hooks
+// cryptex calls, and the atomics std/sync calls. built as an object of its
+// own, so these definitions are not merged with the declarations.
+// the atomics take the windows registers: rcx, rdx, r8.
+
 export fn mettle_safety_region_begin(p: rawptr, n: int64) { }
 export fn mettle_safety_region_end(p: rawptr) { }
+
+// returns what was there
+@naked export fn mettle_atomic_compare_exchange_i32(target: int32*, exchange: int32, comparand: int32) -> int32 {
+  asm {
+    mov eax, r8d
+    lock cmpxchg [rcx], edx
+    ret
+  }
+}
+
+// returns what was there
+@naked export fn mettle_atomic_exchange_i32(target: int32*, value: int32) -> int32 {
+  asm {
+    mov eax, edx
+    xchg [rcx], eax
+    ret
+  }
+}
+
+// returns the new value
+@naked export fn mettle_atomic_inc_i32(target: int32*) -> int32 {
+  asm {
+    mov eax, 1
+    lock xadd [rcx], eax
+    add eax, 1
+    ret
+  }
+}
+
+// returns the new value
+@naked export fn mettle_atomic_dec_i32(target: int32*) -> int32 {
+  asm {
+    mov eax, -1
+    lock xadd [rcx], eax
+    sub eax, 1
+    ret
+  }
+}

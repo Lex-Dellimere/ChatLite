@@ -2,7 +2,7 @@
 
 A chat server and a desktop client for a small team, written in Mettle.
 
-The server runs on one Linux machine and keeps everything that was said. The client is a MythicUI window for Linux and Windows. People talk in channels that anyone can open. The left strip lists the channels, a count of unread lines on each, and who is connected now. A message written while the server is away waits in grey and goes out when the connection comes back. The client finds the server again by itself after a restart or a dropped network, and asks for what it missed.
+The server runs on one Linux machine and keeps everything that was said. Everything goes over HTTPS on port 443, so the chat works on networks that let only web traffic out, and through an HTTPS proxy. The client is a MythicUI window for Linux and Windows. People talk in channels that anyone can open. The left strip lists the channels, a count of unread lines on each, and who is connected now. A message written while the server is away waits in grey and goes out when the connection comes back. The client finds the server again by itself after a restart or a dropped network, and asks for what it missed.
 
 ![The client](docs/client.png)
 
@@ -12,7 +12,7 @@ The window has a light and a dark theme. The button at the bottom of the left st
 
 ## Building
 
-You need the Mettle compiler next to this folder (`../Mettle/bin/mettle`, or set `METTLE`), the `alph`, `cryptex` and `mythic_ui` folders next to this one (paths in `mettle.deps`), and `x86_64-w64-mingw32-gcc` for the Windows build.
+You need the Mettle tree at `../mettle`: the compiler (`../mettle/Mettle/bin/mettle`, or set `METTLE`) and the `alph`, `cryptex`, `mtls` and `mythic_ui` libraries (paths in `mettle.deps`). The Windows build also needs `x86_64-w64-mingw32-gcc`.
 
 ```bash
 ./build.sh
@@ -32,13 +32,13 @@ That builds:
 On Linux, from the unpacked tarball (in this folder the scripts are in `install/`):
 
 ```bash
-./install.sh client --invite "HOST:7070/KEY/CODE" --name ada
+./install.sh client --invite "HOST/KEY/CODE" --name ada
 ```
 
 On Windows, from the unpacked zip, in PowerShell:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Invite "HOST:7070/KEY/CODE" -Name ada
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Invite "HOST/KEY/CODE" -Name ada
 ```
 
 Both install for the current user only, with no administrator rights: `~/.local/bin/chat` and a menu entry on Linux, `%LOCALAPPDATA%\Programs\Chat\chat.exe` and a Start menu entry on Windows (`-Desktop` adds a desktop shortcut). `-Invite` and `-Name` are optional; without them the window asks on its first start. `./install.sh remove-client` and `.\install.ps1 -Remove` take the client away and leave the key and settings. Windows may warn about the exe the first time, because it is not signed.
@@ -46,19 +46,19 @@ Both install for the current user only, with no administrator rights: `~/.local/
 ## Trying it on one machine
 
 ```bash
-build/server --data /tmp/chat-data --invite 127.0.0.1
-build/server --data /tmp/chat-data
+build/server --data /tmp/chat-data --port 8443 --invite 127.0.0.1
+build/server --data /tmp/chat-data --port 8443
 build/chat --home /tmp/ada
 build/chat --home /tmp/lin
 ```
 
-The first line prints an invite. Paste it into each window with a name. `--home` keeps each window's key and settings apart; without it the client uses `~/.config/chat`, or `%APPDATA%\chat` on Windows.
+Port 443 needs root or the `CAP_NET_BIND_SERVICE` capability, so a test on your own machine uses a higher port. The first line prints an invite. Paste it into each window with a name. `--home` keeps each window's key and settings apart; without it the client uses `~/.config/chat`, or `%APPDATA%\chat` on Windows.
 
 ## Putting the server on an Azure VM
 
 These steps assume an Ubuntu or Debian VM on x86-64 (not an Arm size such as B2pts) with a public IP address.
 
-1. Open the port. In the Azure portal, go to the VM, then Networking, and add an inbound port rule: TCP, destination port 7070, allow.
+1. Allow HTTPS in. The VM's network security group needs an inbound rule for TCP port 443. A VM made with "HTTPS (443)" ticked under inbound ports has it already; otherwise add it under Networking.
 
 2. Copy the package to the VM and unpack it:
 
@@ -74,18 +74,30 @@ These steps assume an Ubuntu or Debian VM on x86-64 (not an Arm size such as B2p
    sudo ./install.sh server
    ```
 
-   This installs `/usr/local/bin/chat-server` and a systemd service named `chat`, opens the port in `ufw` if it runs, and prints the invite. On Azure it finds the VM's public address itself; elsewhere give it with `--host`. `--port` picks another port. systemd starts the server at boot and again two seconds after it stops for any reason. It runs as a user with no other rights and can write only to `/var/lib/chat`.
+   This installs `/usr/local/bin/chat-server` and a systemd service named `chat` on port 443, opens the port in `ufw` if it runs, and prints the invite. On Azure it finds the VM's public address itself; elsewhere give it with `--host`. `--port` picks another port. The service may bind port 443 and nothing more. systemd starts the server at boot and again two seconds after it stops for any reason. It runs as a user with no other rights and can write only to `/var/lib/chat`.
 
-4. Send the invite to your team. Anyone who has it can join, so share it the way you would share a password. `sudo chat-server --data /var/lib/chat --invite VM_IP` prints it again.
+4. Check it from your own machine: `curl -k https://VM_IP/` answers with a line saying it is a chat server.
+
+5. Send the invite to your team. Anyone who has it can join, so share it the way you would share a password. `sudo chat-server --data /var/lib/chat --invite VM_IP` prints it again.
 
 Useful afterwards:
 
 - `journalctl -u chat -f` shows who connects and leaves.
-- `/var/lib/chat` holds all of the server's state: `server.key`, `join.code`, `users.log`, `channels.log` and a file for each channel in `rooms/`. Back up that folder. A new `server.key` means every client has to be given a new invite.
+- `/var/lib/chat` holds all of the server's state: `server.key`, `join.code`, the TLS certificate `tls.crt` and its key `tls.key`, `users.log`, `channels.log` and a file for each channel in `rooms/`. Back up that folder. A new `server.key` means every client has to be given a new invite.
 - `sudo chat-server --data /var/lib/chat --show-record` prints the last messages each core of the server ran, read from `/var/lib/chat/record`. The file outlives the process, so after a crash it shows what the server was doing.
 - To stop new people from joining with an old invite, run `sudo chat-server --data /var/lib/chat --new-code`, then `sudo systemctl restart chat`, and send the new invite. People who already joined keep working.
 - To update the server, run `sudo ./install.sh server` again from the new package. Clients reconnect within a few seconds.
 - `sudo ./install.sh remove-server` takes the server away and keeps its data; `--purge` removes the data too.
+
+## HTTPS
+
+The server listens for TLS on port 443 and speaks HTTP/1.1. A request for `/chat` that asks for a WebSocket is upgraded, and the chat's own frames then travel inside binary WebSocket messages. Any other request gets a one-line page, so the server looks like a small website to anything on the way.
+
+The server makes its own TLS certificate on its first start (Ed25519, signed by itself, in `tls.crt` and `tls.key`), the way it makes its own key. The client does not check that certificate. Inside the WebSocket the chat is sealed with Noise to the server key in the invite, so a wrong server, or a proxy that opens the TLS, still learns nothing and cannot pass for the server. A certificate from a public authority can be used instead: `sudo ./install.sh server --cert fullchain.pem --key privkey.pem` hands it to the service.
+
+When `HTTPS_PROXY` (or `https_proxy`) is set, as `http://host:port`, the client asks that proxy for a tunnel with `CONNECT`. Proxies that want a password are not supported.
+
+The client's TLS is its own, in `src/proto/tls.mettle`: TLS 1.3 with X25519 and ChaCha20-Poly1305, from the same portable code as the Noise layer, so the Linux and Windows clients run the same code. The server's TLS is mtls. The cryptex code under mtls crashes or gives wrong answers on Windows, as described under the Noise handshake below, which is why the client does not use it. `tests/tls_test.mettle` connects the client's TLS to any TLS 1.3 server; it was checked against mtls and OpenSSL, on Linux and as a Windows build under Wine.
 
 ## How it works
 
@@ -93,6 +105,10 @@ Useful afterwards:
 sequenceDiagram
   participant C as client
   participant S as server
+  C->>S: TLS 1.3 handshake on port 443
+  C->>S: GET /chat, Upgrade: websocket
+  S->>C: 101 Switching Protocols
+  Note over C,S: from here on, websocket messages inside TLS
   C->>S: Noise IK message 1: ephemeral key, client key sealed
   S->>C: Noise IK message 2: ephemeral key
   Note over C,S: every later frame is sealed with ChaCha20-Poly1305
@@ -126,7 +142,7 @@ flowchart LR
     room --> files[(rooms/*.log)]
     hall --> ufiles[(users.log, channels.log)]
   end
-  core <-- proto: conn, wire, noise --> door
+  core <-- https, websocket, noise --> door
 ```
 
 ## Tests
@@ -137,7 +153,7 @@ build/crypto_test
 build/cipher_match
 ```
 
-`tests/e2e.sh` runs the server and headless clients (`tests/bot.mettle`, which drives the same client core as the window) and checks 23 things: two clients hear each other, both come back after the server restarts, a line sent across the restart arrives, a newcomer loads the history and pages back through it, a wrong join code, a taken name and a wrong server key are refused, a flood is slowed, a log with a torn last record loads, a room that crashes comes back with its history and takes new lines, and the record can be read after `kill -9`. The crash comes from `--test-crash`, a flag for tests that makes a line saying `/crash` fail its room.
+`tests/e2e.sh` runs the server and headless clients (`tests/bot.mettle`, which drives the same client core as the window) and checks 24 things: two clients hear each other, both come back after the server restarts, a line sent across the restart arrives, a newcomer loads the history and pages back through it, a wrong join code, a taken name and a wrong server key are refused, a flood is slowed, a log with a torn last record loads, a room that crashes comes back with its history and takes new lines, the record can be read after `kill -9`, and a browser gets a page. All of it runs over HTTPS. The crash comes from `--test-crash`, a flag for tests that makes a line saying `/crash` fail its room.
 
 ## Limits
 
@@ -147,4 +163,5 @@ build/cipher_match
 - If the connection drops after the server took a message but before the sender heard back, the client sends it again and it shows twice.
 - The server keeps every line in memory, about 100 bytes for a short one. A team that writes ten thousand lines a day needs about 400 MB after a year.
 - The server holds 64 channels and 4,096 connections at most.
+- The client checks no TLS certificate, by design (see HTTPS above). A network that blocks every certificate it does not trust also blocks the server's own; give the server a public certificate there.
 - There is no way to remove a person yet. A new join code stops new people from joining with an old invite.

@@ -11,6 +11,7 @@ import "std/time";
 import "chat/proto/noise";
 import "chat/proto/wire";
 import "chat/proto/conn";
+import "chat/client/link";
 import "chat/client/env_linux" if linux;
 import "chat/client/env_windows" if windows;
 
@@ -20,6 +21,7 @@ export const CS_CONNECTING: int32 = 2;
 export const CS_SHAKE: int32 = 3;
 export const CS_HELLO: int32 = 4;
 export const CS_READY: int32 = 5;
+export const CS_LINK: int32 = 6;     // connected: tls and the websocket are being set up
 
 const CONNECT_MS: int64 = 8000;
 const PING_MS: int64 = 20000;
@@ -72,6 +74,8 @@ export struct ChatCore {
   dark: bool;
   state: int32;
   conn: ChatConn;
+  link: ChatLink;
+  proxied: bool;
   next_try: int64;
   backoff: int64;
   deadline: int64;
@@ -201,6 +205,7 @@ fn save_settings(c: ChatCore*) -> bool {
     var key: string = view(&hex[0], 64);
     var code: string = chat_invite_code(&c->inv);
     var line: string = "invite={host}:{c->inv.port}/{key}/{code}\n";
+    if (c->inv.port == CHAT_PORT) { line = "invite={host}/{key}/{code}\n"; }
     chat_put_bytes(&b, line.chars, (int64)line.length);
   }
   var nm: string = "name={chat_core_name(c)}\n";
@@ -367,6 +372,7 @@ fn send_buf(c: ChatCore*, b: ChatBuf*) {
 }
 
 fn fail(c: ChatCore*, why: string, now: int64) {
+  chat_link_free(&c->link);
   chat_conn_close(&c->conn);
   c->nonline = 0;
   for i: int64 in 0..c->nchans { c->chans[i].asking = false; }
@@ -378,17 +384,64 @@ fn fail(c: ChatCore*, why: string, now: int64) {
   set_status(c, "{why}. Trying again in {secs} s");
 }
 
+// an http proxy from HTTPS_PROXY or https_proxy, as http://host:port or host:port
+fn proxy_of(out: uint8*, port: int32*) -> int64 {
+  var buf: uint8[512];
+  var n: int64 = chat_env("HTTPS_PROXY", &buf[0], 500);
+  if (n <= 0) { n = chat_env("https_proxy", &buf[0], 500); }
+  if (n <= 0) { return 0; }
+  var a: int64 = 0;
+  var s: string = view(&buf[0], n);
+  if (n > 7 && view(&buf[0], 7) == "http://") { a = 7; }
+  if (n > 8 && view(&buf[0], 8) == "https://") { a = 8; }
+  var z: int64 = a;
+  while (z < n && buf[z] != (uint8)47) { z = z + 1; }
+  var colon: int64 = -1;
+  for i: int64 in a..z {
+    if (buf[i] == (uint8)58) { colon = i; }
+    if (buf[i] == (uint8)64) { return 0; }
+  }
+  *port = 8080;
+  var hend: int64 = z;
+  if (colon > a) {
+    var p: int64 = 0;
+    for i: int64 in colon + 1..z {
+      var d: int32 = (int32)buf[i] - 48;
+      if (d < 0 || d > 9) { return 0; }
+      p = p * 10 + (int64)d;
+    }
+    if (p <= 0 || p > 65535) { return 0; }
+    *port = (int32)p;
+    hend = colon;
+  }
+  if (hend <= a) { return 0; }
+  memcpy((rawptr)out, (rawptr)&buf[a], hend - a);
+  return hend - a;
+}
+
 fn start(c: ChatCore*, now: int64) {
   var addrs: NetAddr[8];
   var count: int32 = 0;
   var host: string = chat_invite_host(&c->inv);
-  set_status(c, "Connecting to {host}");
-  match (net_resolve(host, c->inv.port, DNS_WANT_ANY, &addrs[0], 8, 3000)) {
+  var to: string = host;
+  var to_port: int32 = c->inv.port;
+  var pbuf: uint8[512];
+  var pport: int32 = 0;
+  var plen: int64 = proxy_of(&pbuf[0], &pport);
+  c->proxied = plen > 0;
+  if (c->proxied) {
+    to = view(&pbuf[0], plen);
+    to_port = pport;
+    set_status(c, "Connecting to {host} through {to}");
+  } else {
+    set_status(c, "Connecting to {host}");
+  }
+  match (net_resolve(to, to_port, DNS_WANT_ANY, &addrs[0], 8, 3000)) {
     case Ok(n): { count = n; }
     case Err(e): { count = 0; }
   }
   if (count <= 0) {
-    fail(c, "Cannot find {host}", now);
+    fail(c, "Cannot find {to}", now);
     return;
   }
   var pick: int32 = 0;
@@ -407,7 +460,7 @@ fn start(c: ChatCore*, now: int64) {
   chat_conn_start(&c->conn, fd, true, &c->sk[0], &c->inv.key[0]);
   c->conn.last_in = now;
   if (r < 0 && r != -NET_EINPROGRESS && r != -NET_EAGAIN && r != -NET_EINTR) {
-    fail(c, "Cannot reach {host}", now);
+    fail(c, "Cannot reach {to}", now);
     return;
   }
   c->state = CS_CONNECTING;
@@ -476,6 +529,7 @@ fn handle(c: ChatCore*, r: ChatRd*, now: int64) {
   } else if (kind == (int64)S_REFUSE) {
     var why: string = chat_get_str(r);
     set_status(c, why);
+    chat_link_free(&c->link);
     chat_conn_close(&c->conn);
     c->state = CS_OFF;
     c->refused = true;
@@ -551,38 +605,44 @@ export fn chat_core_tick(c: ChatCore*, now: int64) {
     var rev: int32 = poll_one(c->conn.fd, NET_POLL_OUT);
     if (rev != 0) {
       if (sock_take_error(c->conn.fd) < 0 || (rev & (NET_POLL_ERR | NET_POLL_HUP)) != 0) {
-        fail(c, "{host} refused the connection", now);
+        if (c->proxied) { fail(c, "The proxy refused the connection", now); } else { fail(c, "{host} refused the connection", now); }
         return;
       }
-      chat_conn_hello(&c->conn);
-      c->state = CS_SHAKE;
+      chat_link_start(&c->link, c->conn.fd, host, c->inv.port, c->proxied);
+      c->state = CS_LINK;
       c->deadline = now + CONNECT_MS;
     } else {
       if (now > c->deadline) { fail(c, "{host} does not answer", now); }
       return;
     }
   }
-  var ev: int32 = NET_POLL_IN;
-  var rev: int32 = poll_one(c->conn.fd, ev);
-  if (rev != 0) {
-    if (!chat_conn_read(&c->conn, now)) {
-      fail(c, "The server closed the connection", now);
-      return;
+  var rev: int32 = poll_one(c->conn.fd, NET_POLL_IN);
+  // what came before the server closed is read first: a refusal comes that way
+  var alive: bool = true;
+  if (rev != 0) { alive = chat_link_read(&c->link, &c->conn, now); }
+  if (c->state == CS_LINK && chat_link_open(&c->link)) {
+    // https is up: the chat's own handshake goes inside it
+    chat_conn_hello(&c->conn);
+    c->state = CS_SHAKE;
+    c->deadline = now + CONNECT_MS;
+  }
+  while (c->state == CS_SHAKE || c->state == CS_HELLO || c->state == CS_READY) {
+    var r: ChatRd = chat_conn_next(&c->conn);
+    if (c->state == CS_SHAKE && c->conn.state == CHAT_CONN_OPEN) {
+      send_hello(c);
+      c->state = CS_HELLO;
     }
-    while (c->state >= CS_SHAKE) {
-      var r: ChatRd = chat_conn_next(&c->conn);
-      if (c->state == CS_SHAKE && c->conn.state == CHAT_CONN_OPEN) {
-        send_hello(c);
-        c->state = CS_HELLO;
-      }
-      if (r.bad) { break; }
-      handle(c, &r, now);
-    }
-    if (c->state == CS_OFF) { return; }
-    if (c->conn.state == CHAT_CONN_DEAD) {
-      fail(c, "The server's key does not match the invite", now);
-      return;
-    }
+    if (r.bad) { break; }
+    handle(c, &r, now);
+  }
+  if (c->state == CS_OFF) { return; }
+  if (c->conn.state == CHAT_CONN_DEAD) {
+    fail(c, "The server's key does not match the invite", now);
+    return;
+  }
+  if (!alive) {
+    fail(c, chat_link_why(&c->link), now);
+    return;
   }
   if (c->state == CS_READY) {
     if (now - c->last_ping > PING_MS) {
@@ -600,8 +660,8 @@ export fn chat_core_tick(c: ChatCore*, now: int64) {
     fail(c, "{host} did not finish the handshake", now);
     return;
   }
-  if (c->conn.outb.n > 0 && !chat_conn_flush(&c->conn)) {
-    fail(c, "The connection broke", now);
+  if ((c->conn.outb.n > 0 || chat_link_pending(&c->link)) && !chat_link_write(&c->link, &c->conn)) {
+    fail(c, chat_link_why(&c->link), now);
   }
 }
 
@@ -619,6 +679,7 @@ export fn chat_core_setup(c: ChatCore*, invite: string, name: string, now: int64
     return false;
   }
   var other: bool = !c->has_inv || !chat_same(&inv.key[0], &c->inv.key[0], 32);
+  chat_link_free(&c->link);
   chat_conn_close(&c->conn);
   if (other) { clear_model(c); }
   memcpy((rawptr)&c->inv, (rawptr)&inv, (int64)sizeof(ChatInvite));
@@ -645,6 +706,7 @@ export fn chat_core_invite_text(c: ChatCore*, buf: uint8*, cap: int64) -> int64 
   var key: string = view(&hex[0], 64);
   var code: string = chat_invite_code(&c->inv);
   var s: string = "{host}:{c->inv.port}/{key}/{code}";
+  if (c->inv.port == CHAT_PORT) { s = "{host}/{key}/{code}"; }
   var n: int64 = (int64)s.length;
   memcpy((rawptr)buf, (rawptr)s.chars, n);
   return n;
@@ -666,7 +728,7 @@ export fn chat_core_say(c: ChatCore*, chan: int64, text: string) {
   c->npend = c->npend + 1;
   if (c->state == CS_READY) {
     send_pending(c, p);
-    chat_conn_flush(&c->conn);
+    chat_link_write(&c->link, &c->conn);
   }
   c->version = c->version + 1;
 }
@@ -678,7 +740,7 @@ export fn chat_core_create(c: ChatCore*, name: string) {
   chat_put_str(&b, name);
   send_buf(c, &b);
   chat_buf_free(&b);
-  chat_conn_flush(&c->conn);
+  chat_link_write(&c->link, &c->conn);
 }
 
 export fn chat_core_older(c: ChatCore*, chan: int64) {
@@ -694,7 +756,7 @@ export fn chat_core_older(c: ChatCore*, chan: int64) {
   chat_put_u16(&b, 100);
   send_buf(c, &b);
   chat_buf_free(&b);
-  chat_conn_flush(&c->conn);
+  chat_link_write(&c->link, &c->conn);
   ch->asking = true;
 }
 

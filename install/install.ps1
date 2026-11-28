@@ -2,7 +2,7 @@
   Installs the chat client on Windows, for the current user. No administrator rights are needed.
 
     .\install.ps1
-    .\install.ps1 -Invite "chat.example.com:7070/key/code" -Name ada
+    .\install.ps1 -Invite "chat.example.com/key/code" -Name ada
     .\install.ps1 -Desktop
     .\install.ps1 -Remove
 

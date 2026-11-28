@@ -262,7 +262,7 @@ fn setup_view(ui: MythicUi*) {
       mythic_text(ui, "Join a chat server", style(MYTHIC_FONT_SEMIBOLD, 24.0, 32.0), INK);
       mythic_text(ui, "Ask whoever runs the server for an invite. It holds the server's address, its key and a join code, and the server prints it with --invite.", wrap(style(MYTHIC_FONT_REGULAR, 15.0, 22.0)), INK2);
       gap(ui, 6.0);
-      mythic_text_input_ex(ui, "Invite", &app.invite, { placeholder: "chat.example.com:7070/key/code", width: mythic_grow() });
+      mythic_text_input_ex(ui, "Invite", &app.invite, { placeholder: "chat.example.com/key/code", width: mythic_grow() });
       if (mythic_last(ui).submitted) { join(ui); }
       mythic_text_input_ex(ui, "Your name", &app.name, { placeholder: "letters, digits, dot, dash", width: mythic_fixed(260.0) });
       if (mythic_last(ui).submitted) { join(ui); }

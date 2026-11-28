@@ -47,6 +47,12 @@ $B/bot --home $T/rui --invite "$INV" --name rui --for 2000 > $T/rui.log
 has $T/rui.log "<ada> first from ada" "a newcomer loads old messages"
 has $T/rui.log "<ada> after restart" "a newcomer loads the newest messages"
 
+# the server is a website to anything else that asks
+if command -v curl >/dev/null; then
+  curl -sk "https://127.0.0.1:$PORT/" > $T/page.txt
+  has $T/page.txt "This is a chat server" "a browser gets a page over https"
+fi
+
 # refusals
 BAD="${INV%/*}/0000000000000000"
 $B/bot --home $T/eve --invite "$BAD" --name eve --for 1500 > $T/eve.log

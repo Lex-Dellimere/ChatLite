@@ -9,7 +9,7 @@
 import "std/mem";
 
 export const CHAT_VERSION: int32 = 2;
-export const CHAT_PORT: int32 = 7070;
+export const CHAT_PORT: int32 = 443;
 export const CHAT_FRAME_MAX: int64 = 65535;
 export const CHAT_NAME_MAX: int64 = 20;
 export const CHAT_CHANNEL_MAX: int64 = 24;
