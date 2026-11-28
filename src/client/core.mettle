@@ -69,6 +69,7 @@ export struct ChatCore {
   name: uint8[24];
   nlen: int64;
   sk: uint8[32];
+  dark: bool;
   state: int32;
   conn: ChatConn;
   next_try: int64;
@@ -204,6 +205,10 @@ fn save_settings(c: ChatCore*) -> bool {
   }
   var nm: string = "name={chat_core_name(c)}\n";
   chat_put_bytes(&b, nm.chars, (int64)nm.length);
+  if (c->dark) {
+    var th: string = "theme=dark\n";
+    chat_put_bytes(&b, th.chars, (int64)th.length);
+  }
   var ok: bool = write_file("{chat_core_home(c)}/settings", b.p, b.n);
   chat_buf_free(&b);
   return ok;
@@ -217,11 +222,15 @@ fn load_settings(c: ChatCore*) {
   while (a < n) {
     var z: int64 = a;
     while (z < n && buf[z] != (uint8)10) { z = z + 1; }
-    var line: string = view(&buf[a], z - a);
+    var e: int64 = z;
+    while (e > a && (buf[e - 1] == (uint8)13 || buf[e - 1] == (uint8)32)) { e = e - 1; }
+    var line: string = view(&buf[a], e - a);
     if (line.length > 7 && view(&buf[a], 7) == "invite=") {
-      c->has_inv = chat_invite_parse(view(&buf[a + 7], z - a - 7), &c->inv);
+      c->has_inv = chat_invite_parse(view(&buf[a + 7], e - a - 7), &c->inv);
     } else if (line.length > 5 && view(&buf[a], 5) == "name=") {
-      set_text(&c->name[0], &c->nlen, CHAT_NAME_MAX, view(&buf[a + 5], z - a - 5));
+      set_text(&c->name[0], &c->nlen, CHAT_NAME_MAX, view(&buf[a + 5], e - a - 5));
+    } else if (line == "theme=dark") {
+      c->dark = true;
     }
     a = z + 1;
   }
@@ -687,6 +696,13 @@ export fn chat_core_older(c: ChatCore*, chan: int64) {
   chat_buf_free(&b);
   chat_conn_flush(&c->conn);
   ch->asking = true;
+}
+
+// the window's theme, kept with the settings
+export fn chat_core_set_dark(c: ChatCore*, on: bool) {
+  c->dark = on;
+  save_settings(c);
+  c->version = c->version + 1;
 }
 
 export fn chat_core_select(c: ChatCore*, chan: int64) {

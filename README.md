@@ -6,6 +6,10 @@ The server runs on one Linux machine and keeps everything that was said. The cli
 
 ![The client](docs/client.png)
 
+![The client with the dark theme](docs/client-dark.png)
+
+The window has a light and a dark theme. The button at the bottom of the left strip switches between them, and the choice is kept with the client's settings.
+
 ## Building
 
 You need the Mettle compiler next to this folder (`../Mettle/bin/mettle`, or set `METTLE`), the `alph`, `cryptex` and `mythic_ui` folders next to this one (paths in `mettle.deps`), and `x86_64-w64-mingw32-gcc` for the Windows build.
@@ -21,7 +25,23 @@ That builds:
 - `build/chat.exe`, the client for Windows. Mettle compiles it to a Windows object and mingw's linker turns it into an exe.
 - the tests in `build/`.
 
-`./build.sh server`, `./build.sh client`, `./build.sh windows` and `./build.sh tests` build one part.
+`./build.sh server`, `./build.sh client`, `./build.sh windows` and `./build.sh tests` build one part. `./build.sh dist` packs what is built into `build/dist/chat-linux-x86_64.tar.gz` (server, Linux client, `install.sh`) and `build/dist/chat-windows-x64.zip` (`chat.exe`, `install.ps1`), for people who install without building.
+
+## Installing the client
+
+On Linux, from the unpacked tarball (in this folder the scripts are in `install/`):
+
+```bash
+./install.sh client --invite "HOST:7070/KEY/CODE" --name ada
+```
+
+On Windows, from the unpacked zip, in PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Invite "HOST:7070/KEY/CODE" -Name ada
+```
+
+Both install for the current user only, with no administrator rights: `~/.local/bin/chat` and a menu entry on Linux, `%LOCALAPPDATA%\Programs\Chat\chat.exe` and a Start menu entry on Windows (`-Desktop` adds a desktop shortcut). `-Invite` and `-Name` are optional; without them the window asks on its first start. `./install.sh remove-client` and `.\install.ps1 -Remove` take the client away and leave the key and settings. Windows may warn about the exe the first time, because it is not signed.
 
 ## Trying it on one machine
 
@@ -36,34 +56,27 @@ The first line prints an invite. Paste it into each window with a name. `--home`
 
 ## Putting the server on an Azure VM
 
-These steps assume an Ubuntu or Debian VM on x86-64 with a public IP address.
+These steps assume an Ubuntu or Debian VM on x86-64 (not an Arm size such as B2pts) with a public IP address.
 
-1. Open the port. In the Azure portal, go to the VM, then Networking, and add an inbound port rule: TCP, destination port 7070, allow. If `ufw` runs on the VM, also run `sudo ufw allow 7070/tcp`.
+1. Open the port. In the Azure portal, go to the VM, then Networking, and add an inbound port rule: TCP, destination port 7070, allow.
 
-2. Copy the server and the service file:
-
-   ```bash
-   scp build/server deploy/chat.service azureuser@VM_IP:/tmp/
-   ```
-
-3. On the VM, install them and start the service:
+2. Copy the package to the VM and unpack it:
 
    ```bash
-   sudo install -m 755 /tmp/server /usr/local/bin/chat-server
-   sudo install -m 644 /tmp/chat.service /etc/systemd/system/chat.service
-   sudo systemctl daemon-reload
-   sudo systemctl enable --now chat
+   scp build/dist/chat-linux-x86_64.tar.gz azureuser@VM_IP:
+   ssh azureuser@VM_IP
+   tar xzf chat-linux-x86_64.tar.gz && cd chat-linux-x86_64
    ```
 
-   systemd starts the server at boot and again two seconds after it stops for any reason. It runs as a user with no other rights and can write only to `/var/lib/chat`.
-
-4. Print the invite, with the address people will use to reach the VM:
+3. Install and start the server:
 
    ```bash
-   sudo chat-server --data /var/lib/chat --invite VM_IP
+   sudo ./install.sh server
    ```
 
-   Send that line to your team. Anyone who has it can join, so share it the way you would share a password.
+   This installs `/usr/local/bin/chat-server` and a systemd service named `chat`, opens the port in `ufw` if it runs, and prints the invite. On Azure it finds the VM's public address itself; elsewhere give it with `--host`. `--port` picks another port. systemd starts the server at boot and again two seconds after it stops for any reason. It runs as a user with no other rights and can write only to `/var/lib/chat`.
+
+4. Send the invite to your team. Anyone who has it can join, so share it the way you would share a password. `sudo chat-server --data /var/lib/chat --invite VM_IP` prints it again.
 
 Useful afterwards:
 
@@ -71,7 +84,8 @@ Useful afterwards:
 - `/var/lib/chat` holds all of the server's state: `server.key`, `join.code`, `users.log`, `channels.log` and a file for each channel in `rooms/`. Back up that folder. A new `server.key` means every client has to be given a new invite.
 - `sudo chat-server --data /var/lib/chat --show-record` prints the last messages each core of the server ran, read from `/var/lib/chat/record`. The file outlives the process, so after a crash it shows what the server was doing.
 - To stop new people from joining with an old invite, run `sudo chat-server --data /var/lib/chat --new-code`, then `sudo systemctl restart chat`, and send the new invite. People who already joined keep working.
-- To update the server, copy the new binary over `/usr/local/bin/chat-server` and run `sudo systemctl restart chat`. Clients reconnect within a few seconds.
+- To update the server, run `sudo ./install.sh server` again from the new package. Clients reconnect within a few seconds.
+- `sudo ./install.sh remove-server` takes the server away and keeps its data; `--purge` removes the data too.
 
 ## How it works
 

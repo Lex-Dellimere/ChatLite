@@ -13,16 +13,53 @@ import "chat/client/core";
 import "chat/client/tz_linux" if linux;
 import "chat/client/tz_windows" if windows;
 
-const PAPER: uint32 = 0xFFF4F0E6;
-const STRIP: uint32 = 0xFFE7E1D3;
-const STRIP_HOVER: uint32 = 0xFFDED7C7;
-const STRIP_SEL: uint32 = 0xFFD5CCB8;
-const RULE: uint32 = 0xFFD2C9B5;
-const INK: uint32 = 0xFF201C17;
-const INK2: uint32 = 0xFF675F51;
-const INK3: uint32 = 0xFF948B7B;
-const RED: uint32 = 0xFF9A2E1C;
-const FIELD: uint32 = 0xFFFBF9F3;
+// paper and ink by day; by night the same ledger, a lamp-lit desk with
+// pale ink on it. set by palette().
+var PAPER: uint32 = 0;
+var STRIP: uint32 = 0;
+var STRIP_HOVER: uint32 = 0;
+var STRIP_SEL: uint32 = 0;
+var RULE: uint32 = 0;
+var INK: uint32 = 0;
+var INK2: uint32 = 0;
+var INK3: uint32 = 0;
+var RED: uint32 = 0;
+var FIELD: uint32 = 0;
+var CONTROL: uint32 = 0;
+var CONTROL_HOVER: uint32 = 0;
+var WASH: uint32 = 0;
+
+fn palette(dark: bool) {
+  if (dark) {
+    PAPER = 0xFF1C1A16;
+    STRIP = 0xFF24211C;
+    STRIP_HOVER = 0xFF2C2822;
+    STRIP_SEL = 0xFF353028;
+    RULE = 0xFF3A352D;
+    INK = 0xFFE8E1D2;
+    INK2 = 0xFFADA493;
+    INK3 = 0xFF7D7567;
+    RED = 0xFFE07A5F;
+    FIELD = 0xFF211F1A;
+    CONTROL = 0xFF5A5347;
+    CONTROL_HOVER = 0xFF8A8172;
+    WASH = 0x00E8E1D2;
+  } else {
+    PAPER = 0xFFF4F0E6;
+    STRIP = 0xFFE7E1D3;
+    STRIP_HOVER = 0xFFDED7C7;
+    STRIP_SEL = 0xFFD5CCB8;
+    RULE = 0xFFD2C9B5;
+    INK = 0xFF201C17;
+    INK2 = 0xFF675F51;
+    INK3 = 0xFF948B7B;
+    RED = 0xFF9A2E1C;
+    FIELD = 0xFFFBF9F3;
+    CONTROL = 0xFFA59A82;
+    CONTROL_HOVER = 0xFF675F51;
+    WASH = 0x00201C17;
+  }
+}
 
 const SHOW_STEP: int64 = 300;
 const GROUP_MS: int64 = 300000;
@@ -49,33 +86,36 @@ struct App {
   title_ver: int64;
   fmt: uint8[64];
   themed: bool;
+  dark: bool;
 }
 
 var app: App;
 
-fn paper_theme() -> MythicTheme {
+fn paper_theme(dark: bool) -> MythicTheme {
+  palette(dark);
   var t: MythicTheme = mythic_theme_light();
+  if (dark) { t = mythic_theme_dark(); }
   var c: MythicColors* = &t.colors;
   c->bg_window = PAPER;
   c->bg_surface = PAPER;
   c->bg_surface_raised = PAPER;
   c->bg_surface_sunken = STRIP;
   c->bg_input = FIELD;
-  c->bg_hover = 0x14201C17;
-  c->bg_pressed = 0x24201C17;
+  c->bg_hover = WASH | 0x14000000;
+  c->bg_pressed = WASH | 0x24000000;
   c->border_subtle = RULE;
   c->border_default = RULE;
-  c->border_strong = 0xFFB4A991;
-  c->border_control = 0xFFA59A82;
-  c->border_control_hover = INK2;
+  c->border_strong = CONTROL;
+  c->border_control = CONTROL;
+  c->border_control_hover = CONTROL_HOVER;
   c->text_primary = INK;
   c->text_secondary = INK2;
   c->text_tertiary = INK3;
-  c->text_disabled = 0xFFB3AB9B;
+  c->text_disabled = INK3;
   c->text_on_accent = PAPER;
   c->accent = INK;
-  c->accent_hover = 0xFF3B352C;
-  c->accent_pressed = 0xFF000000;
+  c->accent_hover = INK2;
+  c->accent_pressed = INK3;
   c->accent_subtle = STRIP;
   c->accent_subtle_hover = STRIP_HOVER;
   c->accent_text = RED;
@@ -84,13 +124,13 @@ fn paper_theme() -> MythicTheme {
   c->focus_glow = 0;
   c->input_border_focus = INK;
   c->caret = RED;
-  c->selection = 0x339A2E1C;
-  c->selection_inactive = 0x22201C17;
+  c->selection = (RED & 0x00FFFFFF) | 0x44000000;
+  c->selection_inactive = WASH | 0x22000000;
   c->btn_secondary_bg = PAPER;
   c->btn_secondary_bg_hover = STRIP;
   c->btn_secondary_bg_pressed = STRIP_SEL;
-  c->btn_secondary_border = 0xFFA59A82;
-  c->btn_secondary_border_hover = INK2;
+  c->btn_secondary_border = CONTROL;
+  c->btn_secondary_border_hover = CONTROL_HOVER;
   c->btn_secondary_border_pressed = INK;
   c->highlight_accent = 0;
   c->highlight_secondary = 0;
@@ -238,6 +278,7 @@ fn setup_view(ui: MythicUi*) {
         }
       mythic_end(ui);
       gap(ui, 18.0);
+      theme_button(ui);
       mythic_text(ui, "This computer's key for the server is kept in {chat_core_home(c)}. Keep that folder to keep your name.", wrap(style(MYTHIC_FONT_REGULAR, 13.0, 18.0)), INK3);
     mythic_end(ui);
   mythic_end(ui);
@@ -276,6 +317,14 @@ fn chan_row(ui: MythicUi*, i: int64) {
   mythic_end(ui);
   mythic_pop_id(ui);
   if (r.clicked) { chat_core_select(c, i); }
+}
+
+fn theme_button(ui: MythicUi*) {
+  var label: string = "Dark theme";
+  if (app.core.dark) { label = "Light theme"; }
+  if (mythic_button_ex(ui, label, { variant: MYTHIC_BTN_GHOST, size: MYTHIC_CTRL_SM })) {
+    chat_core_set_dark(&app.core, !app.core.dark);
+  }
 }
 
 fn strip(ui: MythicUi*) {
@@ -323,6 +372,7 @@ fn strip(ui: MythicUi*) {
         app.setup = true;
         app.filled = false;
       }
+      theme_button(ui);
     mythic_end(ui);
   mythic_end(ui);
   rule_v(ui);
@@ -530,8 +580,9 @@ fn frame(ui: MythicUi*, ud: rawptr) {
     chat_core_tick(c, time_mono_ms());
   }
   mythic_request_frame_in(ui, 100);
-  if (!app.themed) {
-    mythic_set_theme(ui, paper_theme());
+  if (!app.themed || app.dark != app.core.dark) {
+    app.dark = app.core.dark;
+    mythic_set_theme(ui, paper_theme(app.dark));
     app.themed = true;
   }
   title(ui);
