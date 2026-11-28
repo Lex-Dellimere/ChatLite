@@ -1,0 +1,77 @@
+// the client and its tests. the server builds with server/build.sh.
+//
+//   mbuild client-linux     build/linux/release/chat
+//   mbuild client-windows   build/windows/release/chat.exe
+//   mbuild test             the crypto tests
+import "mbuild/api";
+
+fn project() {
+  mb_package("chatlite", "0.1.0");
+  mb_meta("description", "A small team chat: desktop client for Linux and Windows");
+  mb_import_root(".");
+  mb_targets("linux");
+  mb_bin("chat", "client/client.mettle");
+  // the headless client tests/e2e.sh drives
+  mb_bin("bot", "tests/bot.mettle");
+  mb_on("linux");
+  // MythicUI loads OpenGL at run time through libc's dlopen
+  mb_link_libs("c");
+  mb_on("");
+  mb_test_bin("crypto", "tests/crypto_test.mettle");
+  mb_test_bin("cipher_match", "tests/cipher_match.mettle");
+}
+
+fn deps() {
+  mb_dep_path("cryptex", "../mettle/cryptex");
+  mb_dep_path("mythic", "../mettle/mythic_ui");
+}
+
+// client-linux: build the linux client, build/linux/release/chat
+fn cmd_client_linux(a: MbArgs*) -> int32 {
+  return mb_mbuild("build -r chat");
+}
+
+// client-windows: build the windows client, build/windows/release/chat.exe
+//
+// mbuild's -t windows runs a windows build of the compiler, and none of the
+// current version exists yet. so the linux compiler writes windows objects
+// and x86_64-w64-mingw32-gcc links them, with client/windows/rt.mettle for
+// the runtime functions the link lacks. METTLE_DIR is the mettle checkout
+// (default ../mettle/Mettle), MINGW_CC the linker.
+fn cmd_client_windows(a: MbArgs*) -> int32 {
+  var dir: string = mb_env("METTLE_DIR");
+  if (dir == "") {
+    dir = "../mettle/Mettle";
+  }
+  var cc: string = mb_env("MINGW_CC");
+  if (cc == "") {
+    cc = "x86_64-w64-mingw32-gcc";
+  }
+  // writes the library paths into mettle.deps, which the compiler reads
+  if (mb_mbuild("fetch") != 0) {
+    return 1;
+  }
+  var out: string = "build/windows/release";
+  var obj: string = "build/windows/obj";
+  if (!mb_mkdirs(out) || !mb_mkdirs(obj)) {
+    mb_fail("cannot make " + out);
+  }
+  var win: string = dir + "/bin/mettle --target x86_64-windows";
+  var rt: string = obj + "/rt_string.obj " + obj + "/rt_hooks.obj";
+  var libs: string = " -lkernel32 -lws2_32 -ladvapi32";
+  var steps: string[6] = [
+    win + " " + dir + "/bin/runtime/string.mettle -o " + obj + "/rt_string.obj",
+    win + " client/windows/rt.mettle -o " + obj + "/rt_hooks.obj",
+    win + " --release client/client.mettle -o " + obj + "/chat.obj",
+    cc + " " + obj + "/chat.obj " + rt + " -o " + out + "/chat.exe -mwindows -luser32 -lgdi32" + libs,
+    win + " tests/crypto_test.mettle -o " + obj + "/crypto_test.obj",
+    cc + " " + obj + "/crypto_test.obj " + rt + " -o " + out + "/crypto_test.exe" + libs
+  ];
+  for i: int64 in 0..6 {
+    if (mb_sh(steps[i]) != 0) {
+      return 1;
+    }
+  }
+  mb_say("Built " + out + "/chat.exe");
+  return 0;
+}

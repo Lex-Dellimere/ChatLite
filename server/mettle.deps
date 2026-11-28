@@ -1,0 +1,4 @@
+chatlite=..
+cryptex=../../mettle/cryptex/src
+alph=../../mettle/alph/src
+mtls=../../mettle/mtls/src

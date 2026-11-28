@@ -13,13 +13,25 @@ A chat server and desktop client for a small team, written in Mettle. The client
 
 ## Building
 
-The Mettle tree is expected at `../mettle`: the compiler and the `alph`, `cryptex`, `mtls` and `mythic_ui` libraries (see `mettle.deps`). The Windows client also needs `x86_64-w64-mingw32-gcc`.
+The Mettle tree is expected at `../mettle`: the compiler and the `alph`, `cryptex`, `mtls` and `mythic_ui` libraries.
+
+The client builds with mbuild:
+
+```bash
+mbuild client-linux
+mbuild client-windows
+```
+
+These write `build/linux/release/chat` and `build/windows/release/chat.exe`. The Windows build needs `x86_64-w64-mingw32-gcc`: the Linux compiler writes Windows objects and mingw links them, until there is a Windows build of the current compiler for `mbuild build -t windows`.
+
+The server builds with its own script, since it uses alph's Linux port:
 
 ```bash
 ./build.sh
+./build.sh dist
 ```
 
-This writes `build/server`, `build/chat` (Linux client) and `build/chat.exe` (Windows client). `./build.sh dist` puts the two clients and `chat-server.tar.gz` (server and installer) in `build/dist`.
+The first writes `build/server`. `dist` adds `build/chat-server.tar.gz`, the server and its installer, to copy to the machine that runs it. The server's library paths are in `server/mettle.deps`.
 
 ## Running the client
 
@@ -73,12 +85,11 @@ The server has one door actor per core for the connections, a hall actor for use
 ## Tests
 
 ```bash
-./build.sh && tests/e2e.sh
-build/crypto_test
-build/cipher_match
+mbuild test
+./build.sh && mbuild build -r bot && tests/e2e.sh
 ```
 
-`tests/e2e.sh` runs the server with headless clients and checks messages, reconnects, history, refusals, rate limits, torn log files, a crashing room and the HTTPS page. `crypto_test` also builds for Windows as `build/win/crypto_test.exe`.
+`mbuild test` runs the crypto tests. `tests/e2e.sh` runs the server with headless clients and checks messages, reconnects, history, refusals, rate limits, torn log files, a crashing room and the HTTPS page. `mbuild client-windows` also writes `crypto_test.exe` for Wine.
 
 ## Limits
 
