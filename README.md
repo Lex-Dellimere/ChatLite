@@ -4,13 +4,6 @@ A chat server and desktop client for a small team, written in Mettle. The client
 
 ![The client](docs/client-dark.png)
 
-## Layout
-
-- `client/`: the desktop client. `client.mettle` is the window, `core.mettle` the connection and state, `link.mettle` and `tls.mettle` the way to the server. `windows/rt.mettle` fills gaps in the Windows link.
-- `server/`: the server, on the alph actor library. `install.sh` sets it up as a systemd service.
-- `shared/`: what both sides speak: messages (`wire`), encryption (`noise`), framing (`conn`) and the WebSocket (`ws`).
-- `tests/`: crypto tests and an end to end test with a headless client.
-
 ## Building
 
 The Mettle tree is expected at `../mettle`: the compiler and the `alph`, `cryptex`, `mtls` and `mythic_ui` libraries.
